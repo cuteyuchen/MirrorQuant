@@ -19,6 +19,7 @@ export const routes: RouteRecordRaw[] = [
   { path: "/accounts/:id", component: () => import("@/views/AccountDetailView.vue"), meta: { requiresAuth: true } },
   { path: "/bindings", component: loadBindings, meta: { requiresAuth: true } },
   { path: "/executions", component: loadExecutions, meta: { requiresAuth: true } },
+  { path: "/opportunities", component: () => import("@/views/OpportunityScanView.vue"), meta: { requiresAuth: true, requiresAdmin: true } },
   // 旧入口保持兼容，待处理订单统一归入执行记录页签。
   { path: "/intents", redirect: { path: "/executions", query: { tab: "intents" } } },
   { path: "/proxies", component: () => import("@/views/ProxiesView.vue"), meta: { requiresAuth: true } },

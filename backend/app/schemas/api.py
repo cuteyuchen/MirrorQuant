@@ -417,3 +417,18 @@ class SettingsUpdate(CamelModel):
     notifications: Optional[NotificationSettings] = None
     risk_defaults: Optional[RiskDefaults] = None
     resilience: Optional[ResilienceSettings] = None
+
+
+class AISettingsUpdate(UpdateModel):
+    nullable_fields = frozenset({"clear_api_key"})
+    enabled: Optional[bool] = None
+    base_url: Optional[str] = Field(default=None, max_length=500)
+    model: Optional[str] = Field(default=None, max_length=160)
+    api_key: Optional[str] = Field(default=None, max_length=512)
+    clear_api_key: Optional[bool] = None
+    max_symbols: Optional[int] = Field(default=None, ge=1, le=30)
+    timeout_sec: Optional[float] = Field(default=None, ge=3.0, le=120.0)
+
+
+class ExperienceRuleUpdate(CamelModel):
+    status: str = Field(pattern="^(candidate|active|retired)$")

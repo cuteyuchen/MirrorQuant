@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { Activity, ClipboardList, GitFork, Globe, LayoutDashboard, LogOut, Network, Settings, UserCog, Users, Wallet } from "lucide-vue-next";
+import { Activity, ClipboardList, GitFork, Globe, LayoutDashboard, LogOut, Network, Radar, Settings, UserCog, Users, Wallet } from "lucide-vue-next";
 import { prefetchCoreRoutes, routeTransitioning } from "@/router";
 import { useAuthStore } from "@/stores/auth";
 import { useBoardStore } from "@/stores/board";
@@ -31,6 +31,7 @@ const isAdmin = computed(() => auth.user?.role === "admin");
 const allNavItems = [
   { key: "dashboard", path: "/dashboard", icon: LayoutDashboard },
   { key: "executions", path: "/executions", icon: ClipboardList },
+  { key: "opportunityScan", path: "/opportunities", icon: Radar },
   { key: "accounts", path: "/accounts", icon: Wallet },
   { key: "bindings", path: "/bindings", icon: GitFork },
   { key: "leads", path: "/leads", icon: Users },
@@ -41,7 +42,7 @@ const allNavItems = [
 ];
 const navItems = computed(() => allNavItems.filter(item => isAdmin.value || ["dashboard", "executions", "accounts", "bindings", "publicFeed"].includes(item.key)));
 const navGroups = computed(() => [
-  { key: "monitoring", items: navItems.value.filter(item => ["dashboard", "executions"].includes(item.key)) },
+  { key: "monitoring", items: navItems.value.filter(item => ["dashboard", "executions", "opportunityScan"].includes(item.key)) },
   { key: "configuration", items: navItems.value.filter(item => ["leads", "accounts", "bindings", "proxies"].includes(item.key)) },
   { key: "system", items: navItems.value.filter(item => ["settings", "users", "publicFeed"].includes(item.key)) },
 ]);

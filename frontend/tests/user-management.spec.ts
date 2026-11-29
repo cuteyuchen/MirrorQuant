@@ -94,6 +94,7 @@ async function renderApp(role: string) {
       { path: "/users", component: { template: "<div>users</div>" } },
       { path: "/leads", component: { template: "<div>leads</div>" } },
       { path: "/executions", component: { template: "<div />" } },
+      { path: "/opportunities", component: { template: "<div />" } },
       { path: "/accounts", component: { template: "<div />" } },
       { path: "/bindings", component: { template: "<div />" } },
       { path: "/proxies", component: { template: "<div />" } },

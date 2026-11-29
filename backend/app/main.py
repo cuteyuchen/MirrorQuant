@@ -22,6 +22,7 @@ from app.api import (
     dashboard,
     leads,
     notifications,
+    opportunity_scan,
     proxies,
     settings as settings_api,
     ws,
@@ -34,6 +35,7 @@ from app.models.domain import LeadSource, TradingAccount, User
 from app.services.lead_collector.freshness import lead_freshness
 from app.services.engine.orchestrator import orchestrator
 from app.services.notifier.outbox import notification_outbox
+from app.services.opportunity_scan.service import opportunity_scheduler
 from app.services.adapters.factory import close_exchange_adapters
 from app.services.lead_collector.binance_bapi import BinanceBapiCollector
 
@@ -70,20 +72,24 @@ async def lifespan(_app: FastAPI):
         # 启动途中失败也进入资源清理，不能遗留后台任务和长连接。
         if settings.enable_background_engine:
             await orchestrator.start()
+            await opportunity_scheduler.start()
         await notification_outbox.start()
         yield
     finally:
         try:
-            await orchestrator.stop()
+            await opportunity_scheduler.stop()
         finally:
             try:
-                await notification_outbox.stop()
+                await orchestrator.stop()
             finally:
-                # 后台任务退出后释放长连接，不能遗留带凭据的客户端。
                 try:
-                    await close_exchange_adapters()
+                    await notification_outbox.stop()
                 finally:
-                    await BinanceBapiCollector.close_clients()
+                    # 后台任务退出后释放长连接，不能遗留带凭据的客户端。
+                    try:
+                        await close_exchange_adapters()
+                    finally:
+                        await BinanceBapiCollector.close_clients()
 
 
 def create_app() -> FastAPI:
@@ -122,6 +128,7 @@ def create_app() -> FastAPI:
     app.include_router(bindings.router)
     app.include_router(proxies.router)
     app.include_router(settings_api.router)
+    app.include_router(opportunity_scan.router)
     app.include_router(notifications.router)
     app.include_router(ws.router)
 

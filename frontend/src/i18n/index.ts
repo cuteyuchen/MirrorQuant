@@ -1,5 +1,6 @@
 import { computed, ref } from "vue";
 import { additions } from "./messages";
+import { opportunityMessages } from "./opportunity";
 
 export type Locale = "zh-CN" | "en-US";
 
@@ -21,7 +22,7 @@ if (typeof document !== "undefined") {
   document.documentElement.lang = currentLocale.value;
 }
 
-export const messages: Record<Locale, Record<string, string>> = {
+const baseMessages: Record<Locale, Record<string, string>> = {
   "zh-CN": {
     "app.beijingTime": "北京时间 (UTC+8)",
     "set.loading": "正在加载设置...",
@@ -1111,6 +1112,15 @@ export const messages: Record<Locale, Record<string, string>> = {
     "calc.collapse": "Collapse Calculator",
     "calc.crossMarginNotice": "Under Cross Margin, unallocated cash acts as an adverse liquidation buffer. Set L_opt as your exchange contract leverage.",
   },
+};
+
+const opportunityByLocale: Record<Locale, Record<string, string>> = {
+  "zh-CN": Object.fromEntries(Object.entries(opportunityMessages).map(([key, value]) => [key, value[0]])),
+  "en-US": Object.fromEntries(Object.entries(opportunityMessages).map(([key, value]) => [key, value[1]])),
+};
+export const messages: Record<Locale, Record<string, string>> = {
+  "zh-CN": { ...baseMessages["zh-CN"], ...opportunityByLocale["zh-CN"] },
+  "en-US": { ...baseMessages["en-US"], ...opportunityByLocale["en-US"] },
 };
 
 // 双语新增文案统一合并，旧页面在迁移中继续使用原有 key。

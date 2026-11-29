@@ -862,3 +862,92 @@ class AccountAlertState(Base):
     message_key: Mapped[str] = mapped_column(String(128), nullable=False)
     params_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     evidence_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+
+class OpportunityScan(Base):
+    """One scheduled or manual opportunity-scan round."""
+
+    __tablename__ = "opportunity_scans"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
+    trigger: Mapped[str] = mapped_column(String(16), default="manual", nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="running", nullable=False)
+    summary_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+
+class OpportunitySignal(Base):
+    __tablename__ = "opportunity_signals"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    scan_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("opportunity_scans.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    symbol: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    asset_class: Mapped[str] = mapped_column(String(16), default="COIN", nullable=False)
+    category: Mapped[str] = mapped_column(String(32), nullable=False)
+    direction: Mapped[str] = mapped_column(String(8), default="neutral", nullable=False)
+    price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    trigger_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    stop_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    target1: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    target2: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    rr: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    suggested_notional: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    worst_loss: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    confidence: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    correlation_hint: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    system_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    ai_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    ai_status: Mapped[str] = mapped_column(String(24), default="disabled", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class AISettings(Base):
+    """Single-row OpenAI-compatible opportunity-analysis configuration."""
+
+    __tablename__ = "ai_settings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    base_url: Mapped[str] = mapped_column(String(500), default="", nullable=False)
+    model: Mapped[str] = mapped_column(String(160), default="", nullable=False)
+    api_key_encrypted: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    max_symbols: Mapped[int] = mapped_column(Integer, default=8, nullable=False)
+    timeout_sec: Mapped[float] = mapped_column(Float, default=20.0, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
+class ExperienceRule(Base):
+    """Candidate/active/retired lessons derived from signal outcomes."""
+
+    __tablename__ = "experience_rules"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="candidate", nullable=False)
+    evidence_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
+class SignalOutcome(Base):
+    __tablename__ = "signal_outcomes"
+    __table_args__ = (
+        UniqueConstraint("signal_id", "horizon_hours", name="uq_signal_outcome_horizon"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    signal_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("opportunity_signals.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    horizon_hours: Mapped[int] = mapped_column(Integer, nullable=False)
+    outcome: Mapped[str] = mapped_column(String(24), default="neither", nullable=False)
+    mfe_pct: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    mae_pct: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    evaluated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)

@@ -881,3 +881,74 @@ export interface AccountDetailSyncResponse {
   datasets: Record<string, DatasetSyncEntry>;
   results: Record<string, { status: string; error?: string | null; count?: number }>;
 }
+
+// 1.4.0 机会扫描。规则数字与 AI 判断分开保存，前端不得自行改写计划数字。
+export type OpportunityCategory = "long_ready" | "short_ready" | "wait_long" | "wait_short"
+  | "pullback_watch" | "rebound_watch" | "hold_existing" | "excluded";
+export interface OpportunityAIJudgement {
+  direction: "long" | "short" | "neutral";
+  confidence: number;
+  reasons: string[];
+  invalidations: string[];
+  riskNotes: string[];
+}
+export interface OpportunitySignal {
+  id: number;
+  symbol: string;
+  assetClass: "COIN" | "EQUITY";
+  category: OpportunityCategory;
+  direction: "long" | "short" | "neutral";
+  price: number | null;
+  triggerPrice: number | null;
+  stopPrice: number | null;
+  target1: number | null;
+  target2: number | null;
+  rr: number | null;
+  suggestedNotional: number | null;
+  worstLoss: number | null;
+  confidence: number | null;
+  correlationHint: string | null;
+  system: Record<string, unknown>;
+  ai: OpportunityAIJudgement | null;
+  aiStatus: string;
+  reasons: string[];
+  invalidations: string[];
+  riskNotes: string[];
+  dataQuality: string;
+}
+export interface OpportunityScan {
+  id: number;
+  createdAt: string | null;
+  trigger: "scheduled" | "manual";
+  status: string;
+  summary: { counts?: Record<string, number>; total?: number; ready?: number; equity?: number;
+    aiStatus?: string; suspect?: number; errors?: number };
+  error: string | null;
+  signals: OpportunitySignal[];
+}
+export interface OpportunityScanHistory {
+  id: number;
+  createdAt: string | null;
+  trigger: string;
+  status: string;
+  summary: OpportunityScan["summary"];
+  error: string | null;
+}
+export interface OpportunityAISettings {
+  enabled: boolean;
+  baseUrl: string;
+  model: string;
+  apiKeyMasked: string;
+  apiKeyConfigured: boolean;
+  maxSymbols: number;
+  timeoutSec: number;
+  updatedAt?: string | null;
+}
+export interface OpportunityExperienceRule {
+  id: number;
+  text: string;
+  status: "candidate" | "active" | "retired";
+  evidence: Record<string, unknown> | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+}

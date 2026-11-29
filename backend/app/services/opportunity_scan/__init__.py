@@ -1,0 +1,1 @@
+"""Opportunity scan domain services."""
