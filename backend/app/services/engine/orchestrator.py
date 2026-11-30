@@ -639,6 +639,7 @@ class EngineOrchestrator:
         proxies: Optional[List[ProxyNode]] = None,
     ) -> Dict[str, Any]:
         started_ms = int(time.time() * 1000)
+        lead_id = lead.id
         if proxies is None:
             proxies = list((await db.scalars(select(ProxyNode).order_by(ProxyNode.priority))).all())
 
@@ -703,7 +704,7 @@ class EngineOrchestrator:
             await self._check_copy_slot(db, lead, previous_snapshot, snapshot)
         except Exception as exc:
             # 名额监控绝不能影响跟单主流程：只记日志。
-            logger.warning("Lead %s slot-watch check failed: %s", lead.id, describe_exception(exc))
+            logger.warning("Lead %s slot-watch check failed: %s", lead_id, describe_exception(exc))
 
         if is_routable_snapshot(snapshot):
             self._last_unverified_logged[lead.id] = "verified"
@@ -720,10 +721,11 @@ class EngineOrchestrator:
             log("Lead %s snapshot is unverified; financial routing deferred", lead.id)
             self._last_unverified_logged[lead.id] = "unverified"
 
+        await db.refresh(lead)
         await self.ws_hub.broadcast(
             {
                 "type": "lead_update",
-                "leadId": lead.id,
+                "leadId": lead_id,
                 "name": lead.name,
                 "marginBalance": lead.margin_balance,
                 "openPositions": snapshot.get("openPositions", []),
