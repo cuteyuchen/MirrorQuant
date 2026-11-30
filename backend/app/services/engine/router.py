@@ -75,6 +75,20 @@ from app.services.notifier.trade import _lead_section, lead_only_message, resolv
 from app.services.proxy.manager import ProxyManager
 
 logger = logging.getLogger("mirrorquant.router")
+_RATE_LIMIT_CODES = frozenset({"-1003", "-1015", "429", "RATE_LIMITED"})
+
+
+def _is_rate_limit_error(exc: BaseException) -> bool:
+    if str(getattr(exc, "code", "") or "") in _RATE_LIMIT_CODES:
+        return True
+    text = str(exc).lower()
+    return (
+        "too many requests" in text
+        or "rate_limited" in text
+        or "exchange cooldown active" in text
+        or "[-1003]" in text
+        or "[-1015]" in text
+    )
 
 BroadcastFn = Optional[Callable[[Dict[str, Any]], Coroutine[Any, Any, None]]]
 
@@ -2864,15 +2878,21 @@ class CopyRouter:
                             await self._adopt_matching_positions(
                                 db, binding, lead, account, adapter, instruments, snapshot,
                                 lead_margin_balance, received_at_ms, notify_cfg)
-                        except Exception:
-                            logger.exception("Position adoption deferred for binding %s", binding.id)
+                        except Exception as exc:
+                            if _is_rate_limit_error(exc):
+                                logger.warning("Position adoption deferred for binding %s: exchange rate limit", binding.id)
+                            else:
+                                logger.exception("Position adoption deferred for binding %s", binding.id)
                     await self._reconcile_auto_blacklist_before_delivery(db, binding, account, adapter)
                     try:
                         await self._adopt_manual_positions(
                             db, binding, lead, account, adapter, instruments, snapshot,
                             received_at_ms, notify_cfg)
-                    except Exception:
-                        logger.exception("Manual position adoption deferred for binding %s", binding.id)
+                    except Exception as exc:
+                        if _is_rate_limit_error(exc):
+                            logger.warning("Manual position adoption deferred for binding %s: exchange rate limit", binding.id)
+                        else:
+                            logger.exception("Manual position adoption deferred for binding %s", binding.id)
                     completed = (await db.scalars(select(BindingDelivery).where(
                         BindingDelivery.binding_id == binding.id, BindingDelivery.state == "APPLIED"))).all()
                     for previous in completed:
@@ -3056,19 +3076,27 @@ class CopyRouter:
                             db, binding, lead, account, adapter, instruments, snapshot,
                             active, lead_margin_balance, notify_cfg, resilience_cfg,
                             risk_defaults_cfg)
-                    except Exception:
-                        logger.exception("Position-diff follow deferred for binding %s", binding.id)
+                    except Exception as exc:
+                        if _is_rate_limit_error(exc):
+                            logger.warning("Position-diff follow deferred for binding %s: exchange rate limit", binding.id)
+                        else:
+                            logger.exception("Position-diff follow deferred for binding %s", binding.id)
                 except Exception as exc:
                     db.info.pop("delivery", None)
                     db.info.pop("snapshot_admission", None)
-                    logger.exception("Follower delivery deferred")
+                    rate_limited = _is_rate_limit_error(exc)
+                    if rate_limited:
+                        logger.warning("Follower delivery deferred: exchange rate limit")
+                    else:
+                        logger.exception("Follower delivery deferred")
                     if isinstance(exc, SQLAlchemyError) or not db.is_active:
                         await db.rollback()
                         await db.refresh(account)
                         await db.refresh(lead)
                         for stale_binding in bindings:
                             await db.refresh(stale_binding)
-                    account.status, account.last_error = "error", redact_proxy_userinfo(str(exc))[:400]
+                    if not rate_limited:
+                        account.status, account.last_error = "error", redact_proxy_userinfo(str(exc))[:400]
                     await db.commit()
         finally:
             try:
