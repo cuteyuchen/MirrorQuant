@@ -21,6 +21,20 @@ const scan: OpportunityScan = {
   }],
 };
 
+const withExcluded: OpportunityScan = {
+  ...scan,
+  summary: { ...scan.summary, total: 3 },
+  signals: [
+    ...scan.signals,
+    {
+      ...scan.signals[0], id: 2, symbol: "NOISYUSDT", category: "excluded", direction: "neutral",
+      price: null, triggerPrice: null, stopPrice: null, target1: null, target2: null, rr: null,
+      suggestedNotional: null, worstLoss: null, confidence: 0, dataQuality: "error",
+      reasons: ["行情接口失败：timeout"], correlationHint: null,
+    },
+  ],
+};
+
 let pinia: ReturnType<typeof createPinia>;
 beforeEach(() => {
   pinia = createPinia(); setActivePinia(pinia);
@@ -28,9 +42,9 @@ beforeEach(() => {
 });
 afterEach(() => { vi.restoreAllMocks(); });
 
-async function mountView() {
+async function mountView(scanPayload: OpportunityScan = scan) {
   vi.spyOn(api, "get").mockImplementation(async endpoint => {
-    if (endpoint === "/api/opportunity-scan/latest") return { item: structuredClone(scan) };
+    if (endpoint === "/api/opportunity-scan/latest") return { item: structuredClone(scanPayload) };
     if (endpoint === "/api/opportunity-scan/history?limit=30") return { items: [{ ...scan, signals: undefined }] };
     if (endpoint === "/api/opportunity-scan/experience-rules") return { items: [] };
     if (endpoint === "/api/opportunity-scan/ai-settings") return { item: {
@@ -60,5 +74,17 @@ describe("机会扫描页", () => {
   it("路由表要求登录且仅管理员可见", () => {
     const route = routes.find(item => item.path === "/opportunities");
     expect(route?.meta).toMatchObject({ requiresAuth: true, requiresAdmin: true });
+  });
+
+  it("默认隐藏 excluded 标的，开关打开后显示且空字段为破折号", async () => {
+    const wrapper = await mountView(withExcluded);
+    expect(wrapper.text()).not.toContain("NOISYUSDT");
+    const toggle = wrapper.findAll('input[type="checkbox"]').find(input => input.element.closest("label")?.textContent?.includes("查看全部"));
+    expect(toggle).toBeTruthy();
+    await toggle!.setValue(true);
+    expect(wrapper.text()).toContain("NOISYUSDT");
+    expect(wrapper.text()).toContain("数据拉取失败");
+    expect(wrapper.text()).toContain("—");
+    wrapper.unmount();
   });
 });

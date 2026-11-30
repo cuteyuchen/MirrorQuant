@@ -322,6 +322,8 @@ class NotificationOutboxDrainer:
                     rows = (await db.scalars(select(NotificationOutbox).where(
                         *conditions, NotificationOutbox.attempts < self.max_attempts,
                         NotificationOutbox.id.not_in(claimed_ids),
+                        or_(NotificationOutbox.merge_key.in_(merge_keys),
+                            NotificationOutbox.merge_key.is_(None)),
                     ).order_by(NotificationOutbox.id).limit(MERGE_TOPUP_LIMIT))).all()
                     candidates = [(row.id, row.payload) for row in rows]
                     await db.commit()

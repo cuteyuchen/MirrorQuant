@@ -204,6 +204,7 @@ SQLITE_MIGRATIONS: Dict[str, List[Tuple[str, str]]] = {
     "notification_outbox": [
         ("execution_id", "INTEGER"),
         ("event_key", "VARCHAR(160)"),
+        ("merge_key", "VARCHAR(160)"),
         ("owner_user_id", "INTEGER"),
         ("lead_id", "INTEGER"),
         ("destination_type", "VARCHAR(32)"),
@@ -465,6 +466,17 @@ def _apply_sqlite_migrations(sync_conn) -> None:
                         "event_key": event_key if isinstance(event_key, str) else None})
                 except (ValueError, TypeError, AttributeError):
                     continue
+        if table == "notification_outbox" and "merge_key" not in existing_cols:
+            # 旧行只有 payload 里的 merge_key；回填后发送前去重才能命中历史事件。
+            for row_id, raw in sync_conn.execute(text("SELECT id, payload FROM notification_outbox")):
+                try:
+                    payload = json.loads(raw)
+                    merge_key = payload.get("merge_key")
+                    sync_conn.execute(text(
+                        "UPDATE notification_outbox SET merge_key=:merge_key WHERE id=:id"
+                    ), {"id": row_id, "merge_key": merge_key if isinstance(merge_key, str) else None})
+                except (ValueError, TypeError, AttributeError):
+                    continue
         if table == "binding_deliveries" and "exit_target_qty" not in existing_cols:
             deliveries = sync_conn.execute(text(
                 "SELECT binding_id, source_event_id, payload_json FROM binding_deliveries"
@@ -489,6 +501,7 @@ def _apply_sqlite_migrations(sync_conn) -> None:
     # create_all 不会为既有表补索引，升级时显式且幂等创建。
     for table, column in (("order_intents", "reporting_complete"),
                           ("notification_outbox", "execution_id"), ("notification_outbox", "event_key"),
+                          ("notification_outbox", "merge_key"),
                           ("notification_outbox", "owner_user_id"), ("notification_outbox", "lead_id"),
                           ("notification_outbox", "destination_type"),
                           ("trading_accounts", "owner_user_id"), ("copy_bindings", "owner_user_id"),

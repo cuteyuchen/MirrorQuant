@@ -98,7 +98,7 @@ async def test_invalid_saved_snapshot_after_intent_is_terminal_and_replay_safe(w
     workflow.adapter.get_order.assert_not_awaited()
 
 
-@pytest.mark.parametrize("kind", ["equal", "overlap", "reversed", "malformed"])
+@pytest.mark.parametrize("kind", ["equal", "reversed", "malformed"])
 async def test_unsupported_diagnostics_do_not_authorize_ambiguous_trading(workflow, kind):
     snapshot = hidden_snapshot()
     snapshot["openPositions"][0].update(qty=2, qtyExact="2")

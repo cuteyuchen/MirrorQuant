@@ -30,13 +30,18 @@ const loadError = ref("");
 const scanError = ref("");
 const testResult = ref("");
 const ruleBusy = ref<number | null>(null);
+const showAll = ref(false);
 let sequence = 0;
 const form = ref({ enabled: false, baseUrl: "", model: "", apiKey: "", maxSymbols: 8, timeoutSec: 20 });
 
 const summary = computed(() => t("opp.summary"));
+const visibleSignals = computed(() => {
+  const signals = latest.value?.signals ?? [];
+  return showAll.value ? signals : signals.filter(signal => signal.category !== "excluded");
+});
 const statusState = (status: string | null | undefined) => status === "ok" ? "healthy" : status === "failed" ? "error" : status === "partial" ? "warning" : "unknown";
 const categoryState = (category: string) => category === "long_ready" || category === "short_ready" ? "healthy"
-  : category === "excluded" ? "error" : "warning";
+  : category === "excluded" ? "unknown" : "warning";
 const aiState = (status: string) => status === "ok" ? "healthy" : status === "unavailable" || status === "rejected" ? "warning" : "unknown";
 function applySettings(value: OpportunityAISettings) {
   settings.value = value;
@@ -140,10 +145,13 @@ onActivated(() => { void load(false); });
       </section>
 
       <section class="space-y-3" aria-labelledby="opp-signals-heading">
-        <h2 id="opp-signals-heading" class="section-title">{{ t("opp.signals") }}</h2>
-        <EmptyState v-if="latest && !latest.signals.length" :title="t('opp.noSignals')" />
+        <div class="flex flex-wrap items-center gap-2">
+          <h2 id="opp-signals-heading" class="section-title">{{ t("opp.signals") }}</h2>
+          <label class="ml-auto flex min-h-8 items-center gap-1.5 text-xs text-muted"><input v-model="showAll" type="checkbox" role="switch" />{{ t("opp.showAll") }}</label>
+        </div>
+        <EmptyState v-if="latest && !visibleSignals.length" :title="t('opp.noSignals')" />
         <div v-else class="grid gap-3 lg:grid-cols-2">
-          <article v-for="signal in latest?.signals ?? []" :key="signal.id" class="space-y-3 rounded-xl border border-border/60 bg-surface/70 p-3.5">
+          <article v-for="signal in visibleSignals" :key="signal.id" class="space-y-3 rounded-xl border border-border/60 bg-surface/70 p-3.5">
             <div class="flex flex-wrap items-start gap-2">
               <div class="min-w-0 flex-1">
                 <div class="flex flex-wrap items-center gap-2">
@@ -165,6 +173,7 @@ onActivated(() => { void load(false); });
               <div class="rounded-lg bg-background/40 px-2 py-1.5"><dt class="text-muted">{{ t("opp.worstLoss") }}</dt><dd class="font-mono tabular-nums">{{ planNumber(signal.worstLoss, "usd") }}</dd></div>
               <div class="rounded-lg bg-background/40 px-2 py-1.5"><dt class="text-muted">{{ t("opp.price") }}</dt><dd class="font-mono tabular-nums">{{ planNumber(signal.price) }}</dd></div>
             </dl>
+            <p v-if="signal.dataQuality === 'error' && signal.price == null" class="rounded-lg border border-danger/20 bg-danger/5 px-2.5 py-2 text-xs text-danger">{{ t("opp.dataMissing") }}</p>
             <div v-if="signal.correlationHint" class="rounded-lg border border-warning/20 bg-warning/5 px-2.5 py-2 text-xs text-warning">{{ t("opp.correlation") }}: {{ signal.correlationHint }}</div>
             <div v-if="signal.reasons.length" class="text-xs"><p class="font-semibold text-muted">{{ t("opp.reasons") }}</p><ul class="mt-1 list-disc space-y-0.5 pl-4 text-muted"><li v-for="reason in signal.reasons" :key="reason">{{ reasonText(reason) }}</li></ul></div>
             <div class="rounded-lg border border-border/50 bg-background/30 px-2.5 py-2 text-xs">

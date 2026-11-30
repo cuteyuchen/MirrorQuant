@@ -22,6 +22,7 @@ from app.core.security import CredentialVault
 from app.core.secret_mask import redact_proxy_userinfo
 from app.schemas.api import ResilienceSettings, RiskDefaults
 from app.models.domain import (
+    AutoBlacklistEntry,
     BindingDebt,
     BindingDelivery,
     BindingPositionProgress,
@@ -48,6 +49,7 @@ from app.services.adapters.base import (
     get_collateral_balance,
 )
 from app.services.adapters.factory import create_exchange_adapter
+from app.services.engine.auto_blacklist import reconcile_auto_blacklist
 from app.services.engine.risk import RiskEngine
 from app.services.engine.equity import collateral_available, equity_baseline, persist_equity
 from app.services.engine.sizer import PositionSizer, exact, format_decimal, format_exact, quantize_down
@@ -1569,8 +1571,11 @@ class CopyRouter:
         for event_id, source in new_source_events.items():
             executed_users = executed_users_by_event.get(event_id, set())
 
-            # Destination A: Lead's own channel
-            if has_lead_channel:
+            # Destination A: Lead's own channel. If this event already has
+            # follower execution notifications, those merged messages carry
+            # the lead section; a separate lead-only row would duplicate the
+            # same signal in the group.
+            if has_lead_channel and not merge_registry.get(event_id) and not executed_users:
                 unit = resolve_display_unit(lead_cfg.get("display_unit"))
                 lead_text = lead_only_message(source, lead_margin_balance, lead=lead, display_unit=unit)
                 row = enqueue_notification(
@@ -1781,10 +1786,22 @@ class CopyRouter:
                         start <= 0 or end < start or (source_bound is not None and end > source_bound)):
                     state.review_reason = "Missing, malformed or future source ordering evidence"
                     continue
-                for other_key, other_start, other_end in intervals:
-                    if source_key != other_key and max(start, other_start) <= min(end, other_end):
+                open_leg = is_open_leg(payload.get("side"), payload.get("positionSide"))
+                for other_key, other_start, other_end, other_open_leg in intervals:
+                    if source_key == other_key or max(start, other_start) > min(end, other_end):
+                        continue
+                    # Concurrent open orders have overlapping lifetimes but
+                    # distinct completion times; their fills are commutative
+                    # in inventory and are ordered by end time / source
+                    # sequence. Close overlaps stay blocked unless both fills
+                    # completed in the same millisecond (commutative, proven
+                    # by the inventory check below): distinct-time overlapping
+                    # closes cannot prove which reduction belonged to which
+                    # cycle step. Mixed legs and equal open completions are
+                    # likewise ambiguous.
+                    if open_leg != other_open_leg or (end == other_end) == open_leg:
                         state.review_reason = "Overlapping source intervals cannot prove causal ordering"
-                intervals.append((source_key, start, end))
+                intervals.append((source_key, start, end, open_leg))
                 prior_by_source[source_key] = end
             if not state.review_reason:
                 for delivery, payload in sorted(rows, key=lambda row: row[0].source_sequence):
@@ -1836,9 +1853,18 @@ class CopyRouter:
                     state.review_reason = "Missing, malformed or future source ordering evidence"
                 elif (timestamp <= state.source_time_ms and delivery.source_event_id != state.source_event_id):
                     state.review_reason = "Late or equal source event conflicts with persisted position ordering"
-                timestamps.setdefault(timestamp, []).append(delivery.source_event_id)
-            if any(len(event_ids) > 1 for event_ids in timestamps.values()):
-                state.review_reason = "Equal timestamps cannot order distinct source events; order IDs are not causal evidence"
+                timestamps.setdefault(timestamp, []).append(
+                    (delivery.source_event_id, is_open_leg(payload.get("side"), payload.get("positionSide"))))
+            for events in timestamps.values():
+                if len(events) <= 1:
+                    continue
+                # Same-millisecond close fills are commutative in inventory:
+                # the snapshot inventory check below proves the combined
+                # reduction, and deterministic source-sequence processing
+                # cannot change the final close target. Equal opens and mixed
+                # legs stay blocked.
+                if not all(not open_leg for _event_id, open_leg in events):
+                    state.review_reason = "Equal timestamps cannot order distinct source events; order IDs are not causal evidence"
             if pending and state.source_remaining_qty is not None and not state.review_reason:
                 predicted = exact(state.source_remaining_qty)
                 for delivery, payload in pending:
@@ -2146,6 +2172,40 @@ class CopyRouter:
         await db.commit()
         return adopted
 
+    async def _reconcile_auto_blacklist_before_delivery(
+        self, db: AsyncSession, binding: CopyBinding, account: TradingAccount,
+        adapter: BaseExchangeAdapter,
+    ) -> None:
+        """Release stale automatic isolation before this round's deliveries run.
+
+        Account sync also reconciles, but lead processing can race it: a
+        pending lead add must not be consumed as BLOCKED_FILTER merely
+        because the account-sync round has not landed yet. Only bindings
+        with automatic entries pay the extra pending-order read.
+        """
+        if not bool(getattr(binding, "auto_blacklist_manual", True)):
+            return
+        has_auto = await db.scalar(select(AutoBlacklistEntry.id).where(
+            AutoBlacklistEntry.binding_id == binding.id).limit(1))
+        if has_auto is None:
+            return
+        if not asyncio.iscoroutinefunction(getattr(adapter, "get_open_orders_normalized", None)):
+            return
+        try:
+            positions = await adapter.get_positions()
+            open_orders = await asyncio.wait_for(adapter.get_open_orders_normalized(), timeout=15.0)
+            await reconcile_auto_blacklist(
+                db, binding, account, positions=positions, open_orders=open_orders)
+            await db.commit()
+            await db.refresh(binding)
+        except Exception as exc:
+            logger.warning(
+                "Auto-blacklist pre-delivery reconciliation failed for binding %s: %s",
+                binding.id, redact_proxy_userinfo(str(exc))[:300],
+            )
+            await db.rollback()
+            await db.refresh(binding)
+
     async def _adopt_manual_positions(
         self, db: AsyncSession, binding: CopyBinding, lead: LeadSource, account: TradingAccount,
         adapter: BaseExchangeAdapter, instruments: Dict[str, Any], snapshot: Dict[str, Any],
@@ -2192,6 +2252,24 @@ class CopyRouter:
             leader_trading[(inst_id, local_pos_side)] = (symbol, lead_qty)
         if not leader_trading:
             return []
+        # Do not adopt a symbol while a lead event for it is still pending:
+        # adoption would lock the cycle ratio to the post-event lead quantity
+        # and absorb the pending increment instead of following it. The next
+        # round adopts the post-execution physical position.
+        pending_legs = set()
+        pending_deliveries = (await db.scalars(select(BindingDelivery).where(
+            BindingDelivery.binding_id == binding.id,
+            BindingDelivery.state != "APPLIED"))).all()
+        for delivery in pending_deliveries:
+            try:
+                payload = json.loads(delivery.payload_json or "{}")
+            except (ValueError, TypeError):
+                continue
+            source = payload.get("_closed") or payload
+            symbol = source.get("symbol")
+            side = str(source.get("positionSide") or source.get("side") or "").upper()
+            if symbol and side in ("LONG", "SHORT"):
+                pending_legs.add((symbol, side))
         positions = await adapter.get_positions()
         physical: Dict[tuple, ExchangePosition] = {}
         for position in positions:
@@ -2199,6 +2277,8 @@ class CopyRouter:
                 physical[(position.inst_id, position.pos_side)] = position
         adopted: List[Dict[str, Any]] = []
         for (inst_id, local_pos_side), (symbol, lead_qty) in leader_trading.items():
+            if (symbol, local_pos_side.upper()) in pending_legs:
+                continue
             mine = physical.get((inst_id, local_pos_side))
             physical_qty = exact(mine.pos) if mine is not None else Decimal("0")
             if mine is not None:
@@ -2786,6 +2866,7 @@ class CopyRouter:
                                 lead_margin_balance, received_at_ms, notify_cfg)
                         except Exception:
                             logger.exception("Position adoption deferred for binding %s", binding.id)
+                    await self._reconcile_auto_blacklist_before_delivery(db, binding, account, adapter)
                     try:
                         await self._adopt_manual_positions(
                             db, binding, lead, account, adapter, instruments, snapshot,

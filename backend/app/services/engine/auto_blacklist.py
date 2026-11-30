@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable, Optional, Sequence
@@ -16,7 +17,7 @@ from typing import Any, Iterable, Optional, Sequence
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.domain import AutoBlacklistEntry, CopyBinding, PositionAllocation, TradingAccount, utcnow
+from app.models.domain import AutoBlacklistEntry, CopyBinding, LeadSource, PositionAllocation, TradingAccount, utcnow
 
 logger = logging.getLogger("mirrorquant.auto_blacklist")
 
@@ -75,7 +76,9 @@ def _owned_total(allocation: Optional[PositionAllocation]) -> Decimal:
 def _position_qty(position: Any) -> Decimal:
     value = getattr(position, "pos", None)
     if value is None and isinstance(position, dict):
-        value = position.get("pos")
+        # Exchange positions use ``pos``; lead snapshot positions use
+        # ``qtyExact``/``qty``. Both must prove non-zero exposure.
+        value = position.get("pos", position.get("qtyExact", position.get("qty", position.get("positionAmt"))))
     number = _decimal(value)
     return abs(number) if number is not None else Decimal("0")
 
@@ -89,6 +92,24 @@ def _field(item: Any, *names: str) -> str:
         if value:
             return str(value)
     return ""
+
+
+def _position_side(item: Any) -> str:
+    raw = _field(item, "pos_side", "posSide", "positionSide", "side").strip().upper()
+    if raw in ("LONG", "SHORT"):
+        return raw
+    if raw == "BUY":
+        return "LONG"
+    if raw == "SELL":
+        return "SHORT"
+    return ""
+
+
+def _is_reduce_only(item: Any) -> bool:
+    value = getattr(item, "reduce_only", None)
+    if value is None and isinstance(item, dict):
+        value = item.get("reduceOnly", item.get("reduce_only"))
+    return value is True
 
 
 def _inst_id(item: Any) -> str:
@@ -108,11 +129,18 @@ def compute_auto_blacklist_changes(
     positions: Sequence[Any],
     open_orders: Sequence[Any],
     allocations: Sequence[PositionAllocation],
+    lead_positions: Sequence[Any] = (),
 ) -> AutoBlacklistDecision:
     """Compute one reconciliation step without touching the database.
 
     ``allocations`` must be scoped to the whole account, not one binding: the
     rule is that the account's symbol has no follow attribution at all.
+
+    A manual position that is aligned with the binding lead's current
+    position (same symbol and same side) is not isolated: the follower is
+    already mirroring the lead on that symbol, so blocking it would only
+    prevent the engine from following the lead's next add. Quantity equality
+    is not required; adoption aligns the ledger to the physical position.
     """
     if not enabled:
         return AutoBlacklistDecision(add=(), remove=())
@@ -125,6 +153,7 @@ def compute_auto_blacklist_changes(
                   if _owned_total(allocation) > _ZERO_TOLERANCE}
 
     physical: dict[str, str] = {}
+    physical_sides: dict[str, set[str]] = {}
     for position in positions:
         inst_id = _inst_id(position)
         if not inst_id or _position_qty(position) <= _ZERO_TOLERANCE:
@@ -132,18 +161,40 @@ def compute_auto_blacklist_changes(
         key = _symbol_key(inst_id)
         if key:
             physical.setdefault(key, _display_symbol(position) or inst_id.strip().upper())
+            side = _position_side(position)
+            if side:
+                physical_sides.setdefault(key, set()).add(side)
+
+    lead_sides: dict[str, set[str]] = {}
+    for position in lead_positions:
+        inst_id = _inst_id(position)
+        if not inst_id or _position_qty(position) <= _ZERO_TOLERANCE:
+            continue
+        key = _symbol_key(inst_id)
+        side = _position_side(position)
+        if key and side:
+            lead_sides.setdefault(key, set()).add(side)
+
+    aligned_keys = {
+        key for key, sides in physical_sides.items()
+        if sides & lead_sides.get(key, set())
+    }
 
     pending: dict[str, str] = {}
     for order in open_orders:
         inst_id = _inst_id(order)
-        if not inst_id:
+        if not inst_id or _is_reduce_only(order):
             continue
         key = _symbol_key(inst_id)
         if key:
             pending.setdefault(key, _display_symbol(order) or inst_id.strip().upper())
 
+    # A resting non-reduce-only manual order can still create exposure that
+    # conflicts with the next lead event, so it keeps the isolation in place.
+    aligned_keys -= set(pending)
+
     exposed_keys = set(physical) | set(pending)
-    unowned_keys = exposed_keys - owned_keys
+    unowned_keys = exposed_keys - owned_keys - aligned_keys
 
     add: list[str] = []
     for key in sorted(unowned_keys):
@@ -155,6 +206,9 @@ def compute_auto_blacklist_changes(
 
     remove: list[str] = []
     for key in sorted(auto_keys):
+        if key in aligned_keys:
+            remove.append(key)
+            continue
         if key in physical or key in pending:
             continue
         remove.append(key)
@@ -224,7 +278,7 @@ async def apply_auto_blacklist_changes(
         )
     for symbol in applied_remove:
         logger.info(
-            "Removed auto-blacklist entry %s for binding %s: position flat and no open orders",
+            "Removed auto-blacklist entry %s for binding %s: flat, aligned with lead, or no isolating exposure",
             symbol, binding.id,
         )
 
@@ -250,6 +304,23 @@ async def reconcile_auto_blacklist(
         AutoBlacklistEntry.binding_id == binding.id
     ))).all())
 
+    lead_positions: list[Any] = []
+    lead = await db.get(LeadSource, binding.lead_id)
+    if lead is not None:
+        try:
+            snapshot = json.loads(lead.snapshot_json or "{}")
+        except (TypeError, ValueError):
+            snapshot = {}
+        if isinstance(snapshot, dict):
+            meta = snapshot.get("openPositionsMeta") or {}
+            as_of = meta.get("asOf") if isinstance(meta, dict) else None
+            # Only a fresh lead snapshot may prove alignment; a stale snapshot
+            # must not release isolation on a symbol the lead may have exited.
+            if isinstance(as_of, (int, float)) and 0 <= int(time.time() * 1000) - int(as_of) <= 300_000:
+                raw_positions = snapshot.get("openPositions")
+                if isinstance(raw_positions, list):
+                    lead_positions = raw_positions
+
     decisions = compute_auto_blacklist_changes(
         enabled=True,
         current_blacklist=_parse_symbols(binding.symbol_blacklist_json),
@@ -257,5 +328,6 @@ async def reconcile_auto_blacklist(
         positions=positions,
         open_orders=open_orders,
         allocations=allocations,
+        lead_positions=lead_positions,
     )
     return await apply_auto_blacklist_changes(db, binding, decisions=decisions)

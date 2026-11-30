@@ -15,8 +15,8 @@ def _alloc(inst_id, qty):
     return SimpleNamespace(inst_id=inst_id, owned_qty=qty, owned_qty_exact=None)
 
 
-def _pos(inst_id, qty):
-    return SimpleNamespace(inst_id=inst_id, symbol=inst_id, pos=qty)
+def _pos(inst_id, qty, side="long"):
+    return SimpleNamespace(inst_id=inst_id, symbol=inst_id, pos=qty, pos_side=side)
 
 
 def _order(inst_id):
@@ -36,6 +36,34 @@ def test_owned_position_is_not_added():
         enabled=True, current_blacklist=[], auto_entries=[],
         positions=[_pos("NVDAUSDT", "15.19")], open_orders=[],
         allocations=[_alloc("NVDAUSDT", Decimal("15.19"))],
+    )
+    assert d.add == () and d.remove == ()
+
+
+def test_aligned_manual_position_is_not_added_and_auto_entry_removed():
+    d = compute_auto_blacklist_changes(
+        enabled=True, current_blacklist=["SKHYNIXUSDT"], auto_entries=["SKHYNIXUSDT"],
+        positions=[_pos("SKHYNIXUSDT", "2.10", "short")], open_orders=[],
+        allocations=[], lead_positions=[{"symbol": "SKHYNIXUSDT", "positionSide": "SHORT", "qtyExact": "1203.59"}],
+    )
+    assert d.add == () and d.remove == ("SKHYNIXUSDT",)
+
+
+def test_opposite_manual_position_stays_isolated():
+    d = compute_auto_blacklist_changes(
+        enabled=True, current_blacklist=["SKHYNIXUSDT"], auto_entries=["SKHYNIXUSDT"],
+        positions=[_pos("SKHYNIXUSDT", "2.10", "long")], open_orders=[],
+        allocations=[], lead_positions=[_pos("SKHYNIXUSDT", "1203.59", "short")],
+    )
+    assert d.add == () and d.remove == ()
+
+
+def test_aligned_position_with_resting_open_order_stays_isolated():
+    d = compute_auto_blacklist_changes(
+        enabled=True, current_blacklist=["SKHYNIXUSDT"], auto_entries=["SKHYNIXUSDT"],
+        positions=[_pos("SKHYNIXUSDT", "2.10", "short")],
+        open_orders=[_order("SKHYNIXUSDT")],
+        allocations=[], lead_positions=[_pos("SKHYNIXUSDT", "1203.59", "short")],
     )
     assert d.add == () and d.remove == ()
 

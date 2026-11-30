@@ -16,7 +16,14 @@ from app.core.database import DEFAULT_SYSTEM_CONFIG, get_session_factory
 from app.core.config import get_settings
 from app.core.security import CredentialVault
 from app.core.secret_mask import mask_sensitive_payload, redact_proxy_userinfo
-from app.models.domain import CopyBinding, LeadSource, NotificationOutbox, ProxyNode, TradingAccount
+from app.models.domain import (
+    AutoBlacklistEntry,
+    CopyBinding,
+    LeadSource,
+    NotificationOutbox,
+    ProxyNode,
+    TradingAccount,
+)
 from app.maintenance.retention import cleanup_retained_records
 from app.services.account_detail.serializers import dt_to_ms
 from app.services.account_detail.snapshots import capture_equity_snapshot
@@ -986,6 +993,12 @@ class EngineOrchestrator:
             account.status = "connected"
             await db.commit()
 
+            # Account sync is the freshest complete position snapshot we have.
+            # Reconcile automatic blacklist entries in the same round instead of
+            # waiting for the throttled risk tick: a flat symbol with no resting
+            # orders must stop blocking the next lead signal immediately.
+            await self._reconcile_auto_blacklist_after_sync(db, account, adapter, positions)
+
             try:
                 now_ms = int(time.time() * 1000)
                 saved = await capture_equity_snapshot(
@@ -1035,6 +1048,64 @@ class EngineOrchestrator:
             account.last_error = redact_proxy_userinfo(str(exc))[:480]
             await db.commit()
             return {"ok": False, "error": account.last_error}
+
+    async def _reconcile_auto_blacklist_after_sync(
+        self, db: AsyncSession, account: TradingAccount, adapter: Any, positions: List[Any],
+    ) -> None:
+        """Remove stale automatic blacklist entries right after account sync.
+
+        Only bindings that currently own automatic entries are queried, so the
+        normal account-sync path pays no extra pending-order request. Pending
+        orders are read once for the account and reused for every binding; a
+        complete inventory is required before any automatic entry is removed.
+        """
+        if not isinstance(db, AsyncSession) or inspect(account, raiseerr=False) is None:
+            return
+        if not asyncio.iscoroutinefunction(getattr(adapter, "get_open_orders_normalized", None)):
+            return
+        try:
+            binding_ids = list((await db.scalars(select(CopyBinding.id).where(
+                CopyBinding.account_id == account.id,
+                CopyBinding.deleted_at.is_(None),
+                CopyBinding.auto_blacklist_manual.is_(True),
+                CopyBinding.id.in_(select(AutoBlacklistEntry.binding_id)),
+            ))).all())
+        except Exception as exc:
+            logger.warning(
+                "Auto-blacklist account-sync lookup failed for account %s: %s",
+                account.id, redact_proxy_userinfo(str(exc))[:300],
+            )
+            return
+        if not binding_ids:
+            return
+        try:
+            open_orders = await asyncio.wait_for(adapter.get_open_orders_normalized(), timeout=15.0)
+        except Exception as exc:
+            logger.warning(
+                "Auto-blacklist account-sync pending orders unavailable for account %s: %s",
+                account.id, redact_proxy_userinfo(str(exc))[:300],
+            )
+            return
+
+        for binding_id in binding_ids:
+            binding = await db.get(CopyBinding, binding_id)
+            if binding is None:
+                continue
+            try:
+                async with db.begin_nested():
+                    await reconcile_auto_blacklist(
+                        db, binding, account,
+                        positions=positions, open_orders=open_orders,
+                    )
+                await db.commit()
+                # The risk tick should not immediately repeat the same
+                # pending-order request after a successful account sync.
+                self._last_auto_blacklist[binding.id] = time.time()
+            except Exception as exc:
+                logger.warning(
+                    "Auto-blacklist account-sync reconciliation failed for binding %s: %s",
+                    binding.id, redact_proxy_userinfo(str(exc))[:300],
+                )
 
 
 orchestrator = EngineOrchestrator()

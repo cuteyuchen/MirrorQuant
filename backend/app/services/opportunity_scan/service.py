@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import DEFAULT_SYSTEM_CONFIG, get_session_factory
 from app.core.security import CredentialVault
 from app.models.domain import (
-    AISettings, AccountOpenOrderSnapshot, ExperienceRule, OpportunityScan, OpportunitySignal, ProxyNode,
+    AISettings, AccountOpenOrderSnapshot, CopyBinding, ExperienceRule, OpportunityScan, OpportunitySignal, ProxyNode,
     SignalOutcome, SystemConfig, TradingAccount, UserPreference, utcnow,
 )
 from app.services.engine.equity import account_equity_display
@@ -23,12 +23,15 @@ from app.services.opportunity_scan import ai
 from app.services.opportunity_scan.market import BinanceMarketClient, collect_market_context, select_symbol_pool
 from app.services.opportunity_scan.outcomes import HORIZONS, derive_experience_rules, evaluate_signal
 from app.services.opportunity_scan.rules import (
-    CATEGORY_EXCLUDED, READY_CATEGORIES, classify, compute_indicators, summarize_category_counts,
+    CATEGORY_EXCLUDED, READY_CATEGORIES, classify, compute_indicators, group_ready_signals,
+    summarize_category_counts,
 )
 from app.services.proxy.manager import ProxyManager
 
 logger = logging.getLogger("mirrorquant.opportunity_scan")
 _scan_lock = asyncio.Lock()
+NOTIFY_DEDUP_HOURS = 24
+NOTIFY_TRIGGER_CHANGE_PCT = 1.0
 
 
 def _number(value: Any) -> Optional[float]:
@@ -132,8 +135,12 @@ async def save_ai_settings(db: AsyncSession, payload: Dict[str, Any]) -> AISetti
 
 
 async def _account_context(db: AsyncSession, owner_user_id: Optional[int] = None) -> Dict[str, Any]:
+    bound_accounts = select(CopyBinding.account_id).where(
+        CopyBinding.is_enabled.is_(True), CopyBinding.deleted_at.is_(None),
+    )
     stmt = select(TradingAccount).where(
         TradingAccount.deleted_at.is_(None), TradingAccount.is_enabled.is_(True),
+        TradingAccount.id.in_(bound_accounts),
     )
     if owner_user_id is not None:
         stmt = stmt.where(TradingAccount.owner_user_id == owner_user_id)
@@ -203,15 +210,20 @@ def _signal_row(signal: Dict[str, Any], scan_id: int) -> OpportunitySignal:
 def serialize_signal(row: OpportunitySignal) -> Dict[str, Any]:
     system = _json(row.system_json, {}) or {}
     ai_value = _json(row.ai_json, None)
+    price = row.price if row.price is not None else system.get("price")
+    quality = system.get("data_quality") or "ok"
+    reasons = list(system.get("reasons") or [])
+    if price is None and quality == "error" and not any("数据拉取失败" in reason for reason in reasons):
+        reasons.append("数据拉取失败，未能取得现价")
     return {
         "id": row.id, "symbol": row.symbol, "assetClass": row.asset_class, "category": row.category,
-        "direction": row.direction, "price": row.price, "triggerPrice": row.trigger_price,
+        "direction": row.direction, "price": price, "triggerPrice": row.trigger_price,
         "stopPrice": row.stop_price, "target1": row.target1, "target2": row.target2, "rr": row.rr,
         "suggestedNotional": row.suggested_notional, "worstLoss": row.worst_loss,
         "confidence": row.confidence, "correlationHint": row.correlation_hint,
         "system": system, "ai": ai_value, "aiStatus": row.ai_status,
-        "reasons": system.get("reasons") or [], "invalidations": system.get("invalidations") or [],
-        "riskNotes": system.get("risk_notes") or [], "dataQuality": system.get("data_quality") or "ok",
+        "reasons": reasons, "invalidations": system.get("invalidations") or [],
+        "riskNotes": system.get("risk_notes") or [], "dataQuality": quality,
     }
 
 
@@ -261,8 +273,8 @@ async def run_scan(
                 pending_orders = account["open_orders"].get(key, 0)
                 async with semaphore:
                     try:
-                        data = await collect_market_context(client, symbol, include_15m=False)
-                        indicators = compute_indicators(data["4h"], data["1h"])
+                        data = await collect_market_context(client, symbol, include_15m=True)
+                        indicators = compute_indicators(data["4h"], data["1h"], data.get("15m"))
                         result = classify(
                             symbol=symbol, asset_class=entry["asset_class"], indicators=indicators,
                             candles_1h=data["1h"], equity=account["equity"],
@@ -277,9 +289,10 @@ async def run_scan(
                                 f"账户已有 {pending_orders} 笔该标的挂单，执行前先核对是否重复暴露",
                             ]
                     except Exception as exc:
+                        detail = str(exc).strip() or type(exc).__name__
                         result = classify(
                             symbol=symbol, asset_class=entry["asset_class"], indicators={}, candles_1h=[],
-                            api_error=type(exc).__name__,
+                            api_error=type(exc).__name__, data_error=detail,
                         )
                         result["funding_rate"] = None
                         result["open_interest"] = None
@@ -342,7 +355,7 @@ async def run_scan(
             scan.status = "ok" if not summary["errors"] else "partial"
             await db.commit()
             if ready:
-                await _notify_ready(db, ready)
+                await _notify_ready(db, ready, scan_id=scan.id)
             return scan
         except Exception as exc:
             await db.rollback()
@@ -355,17 +368,63 @@ async def run_scan(
             return failed
 
 
-async def _notify_ready(db: AsyncSession, ready: List[Dict[str, Any]]) -> None:
+def _trigger_changed(current: Any, previous: Any) -> bool:
+    current_price = _number(current)
+    previous_price = _number(previous)
+    if current_price is None or current_price <= 0:
+        return False
+    if previous_price is None or previous_price <= 0:
+        return True
+    return abs(current_price / previous_price - 1.0) > NOTIFY_TRIGGER_CHANGE_PCT / 100.0
+
+
+async def _should_notify(db: AsyncSession, item: Dict[str, Any], scan_id: int, cutoff: datetime) -> bool:
+    """Only re-alert a ready symbol/direction after 24h or a >1% trigger move."""
+    previous = await db.scalar(
+        select(OpportunitySignal)
+        .where(
+            OpportunitySignal.symbol == item["symbol"],
+            OpportunitySignal.direction == item["direction"],
+            OpportunitySignal.category.in_(READY_CATEGORIES),
+            OpportunitySignal.scan_id != scan_id,
+            OpportunitySignal.created_at >= cutoff,
+        )
+        .order_by(desc(OpportunitySignal.created_at), desc(OpportunitySignal.id))
+        .limit(1)
+    )
+    if previous is None:
+        return True
+    return _trigger_changed(item.get("trigger_price"), previous.trigger_price)
+
+
+def _ready_message(groups: List[List[Dict[str, Any]]]) -> str:
+    lines = ["📡 MirrorQuant 机会扫描"]
+    for group in groups:
+        lead = group[0]
+        direction = "做多" if lead["direction"] == "long" else "做空"
+        lines.append(f"{lead['symbol']} {direction} ｜ 触发 {lead['trigger_price']} ｜ 止损 {lead['stop_price']} "
+                     f"｜ 目标1 {lead['target1']} ｜ 盈亏比 {lead['rr']}")
+        if len(group) > 1:
+            related = "、".join(f"{row['symbol']}（触发 {row['trigger_price']}）" for row in group[1:])
+            total_worst = sum(float(row.get("worst_loss") or 0.0) for row in group)
+            lines.append(f"同方向相关：{related}；该组合计最坏亏损 {total_worst:.2f}")
+            hint = lead.get("correlation_hint")
+            if hint:
+                lines.append(f"相关性提示：{hint}")
+    return "\n".join(lines)
+
+
+async def _notify_ready(db: AsyncSession, ready: List[Dict[str, Any]], *, scan_id: int) -> None:
     try:
         cfg = await _notification_config(db)
         if not any(cfg.get(f"{channel}_enabled") for channel in ("webhook", "telegram", "wecom", "dingtalk", "outbox")):
             return
-        lines = ["📡 MirrorQuant 机会扫描"]
-        for item in ready:
-            direction = "做多" if item["direction"] == "long" else "做空"
-            lines.append(f"{item['symbol']} {direction} ｜ 触发 {item['trigger_price']} ｜ 止损 {item['stop_price']} "
-                         f"｜ 目标1 {item['target1']} ｜ 盈亏比 {item['rr']}")
-        await NotificationService.dispatch(cfg, title="机会扫描：发现可开信号", message="\n".join(lines),
+        cutoff = utcnow() - timedelta(hours=NOTIFY_DEDUP_HOURS)
+        fresh = [item for item in ready if await _should_notify(db, item, scan_id, cutoff)]
+        if not fresh:
+            return
+        groups = group_ready_signals(fresh)
+        await NotificationService.dispatch(cfg, title="机会扫描：发现可开信号", message=_ready_message(groups),
                                            event_type="opportunity_scan")
     except Exception:
         logger.warning("Opportunity scan notification failed", exc_info=True)

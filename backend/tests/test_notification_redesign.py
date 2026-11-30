@@ -396,6 +396,11 @@ async def test_append_account_execution_and_tenant_isolation(monkeypatch):
             platform="binance_bapi",
             portfolio_id="aoying-multi",
             seen_order_keys_json=json.dumps(["seeded_key"]),
+            notification_config_json=json.dumps({
+                "webhook_enabled": True,
+                "webhook_url": "https://lead.test/hook",
+                "notify_on_lead_order": True,
+            }),
         )
         db.add(lead)
         await db.flush()

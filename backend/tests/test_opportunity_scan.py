@@ -8,8 +8,9 @@ import pytest
 from app.services.opportunity_scan.ai import AIError, validate_ai_item, validate_ai_response
 from app.services.opportunity_scan.outcomes import derive_experience_rules, evaluate_signal
 from app.services.opportunity_scan.rules import (
-    CATEGORY_EXCLUDED, CATEGORY_LONG_READY, CATEGORY_PULLBACK_WATCH, CATEGORY_SHORT_READY,
-    CATEGORY_WAIT_LONG, CATEGORY_WAIT_SHORT, classify,
+    CATEGORY_EXCLUDED, CATEGORY_LONG_READY, CATEGORY_PULLBACK_WATCH, CATEGORY_REBOUND_WATCH,
+    CATEGORY_SHORT_READY, CATEGORY_WAIT_LONG, CATEGORY_WAIT_SHORT, classify, correlation_group,
+    group_ready_signals,
 )
 
 
@@ -32,6 +33,11 @@ def _indicators(price: float, ema20: float, ema50: float, *, atr: float = 10.0, 
         "rsi14_1h": rsi, "rsi14_4h": rsi, "macd_hist_1h": 0.5, "macd_hist_4h": 0.4,
         "atr14_1h": atr, "atr14_4h": atr,
         "donchian20_1h": {"upper": price + 30.0, "lower": price - 30.0},
+        "donchian20_4h": {"upper": price + 30.0, "lower": price - 30.0},
+        "bollinger_position_4h": 0.5,
+        "ema20_15m": price, "ema50_15m": price,
+        "last_close_15m": price, "last_low_15m": price, "last_high_15m": price,
+        "candles_15m": [{"o": price - 0.1, "c": price, "h": price, "l": price - 0.2}] * 3,
         "volume_ratio_1h": 1.3, "jump_suspect_4h": False,
     }
 
@@ -68,8 +74,10 @@ def test_strong_confirmation_raises_risk_to_two_percent_cap():
 
 def test_classify_short_ready_and_wait_path():
     candles = _candles(40, 200.0, -0.2)
+    short_indicators = _indicators(190.0, 192.0, 195.0, atr=5.0, rsi=35.0)
+    short_indicators["candles_15m"] = [{"o": 190.1, "c": 190.0, "h": 190.2, "l": 189.8}] * 3
     result = classify(symbol="ETHUSDT", asset_class="COIN",
-                      indicators=_indicators(190.0, 192.0, 195.0, atr=5.0, rsi=35.0), candles_1h=candles)
+                      indicators=short_indicators, candles_1h=candles)
     assert result["category"] == CATEGORY_SHORT_READY
     assert result["direction"] == "short"
     wait = classify(symbol="ETHUSDT", asset_class="COIN",
@@ -99,6 +107,146 @@ def test_suspect_and_held_are_downgraded():
     assert "不给加仓结论" in "".join(held["reasons"])
     failed = classify(symbol="XUSDT", asset_class="COIN", indicators={}, candles_1h=[], api_error="Timeout")
     assert failed["category"] == CATEGORY_EXCLUDED and failed["data_quality"] == "error"
+
+
+def test_excluded_with_valid_data_keeps_price_and_failure_names_reason():
+    candles = _candles(40, 100.0, 0.0)
+    neutral = _indicators(100.0, 100.0, 100.0)
+    neutral.update({"ema20_4h": 101.0, "ema50_4h": 100.0, "last_close_4h": 100.0})
+    result = classify(symbol="FLATUSDT", asset_class="COIN", indicators=neutral, candles_1h=candles)
+    assert result["category"] == CATEGORY_EXCLUDED
+    assert result["price"] == pytest.approx(100.0)
+    assert result["data_quality"] == "ok"
+    failed = classify(symbol="TIMEOUTUSDT", asset_class="COIN", indicators={}, candles_1h=[],
+                      api_error="MarketDataError", data_error="Binance public data unavailable: timeout")
+    assert "timeout" in "".join(failed["reasons"])
+    assert failed["data_quality"] == "error"
+    missing = classify(symbol="EMPTYUSDT", asset_class="COIN", indicators={}, candles_1h=[])
+    assert missing["data_quality"] == "error"
+    assert missing["price"] is None
+    assert any("无数据" in reason for reason in missing["reasons"])
+
+
+def test_missing_structural_target_is_never_ready_and_never_uses_fixed_rr():
+    # 04:02 海力士式贴高点：触发上方没有真实结构目标，旧实现会造出 1.8 倍目标。
+    candles = _candles(40, 100.0, 0.2)
+    indicators = _indicators(110.0, 108.0, 105.0, atr=5.0)
+    indicators["donchian20_1h"] = {"upper": 109.0, "lower": 90.0}
+    indicators["donchian20_4h"] = {"upper": 200.0, "lower": 80.0}
+    result = classify(symbol="SKHYNIXUSDT", asset_class="EQUITY", indicators=indicators, candles_1h=candles)
+    assert result["category"] != CATEGORY_LONG_READY
+    assert result["category"] == CATEGORY_PULLBACK_WATCH
+    assert result["target1"] is None and result["rr"] is None
+    assert all("近端压力" not in reason for reason in result["reasons"])
+    assert any("没有可用的真实结构目标" in reason for reason in result["reasons"])
+
+
+def test_missing_15m_pullback_confirmation_blocks_ready():
+    candles = _candles(40, 100.0, 0.2)
+    indicators = _indicators(110.0, 108.0, 105.0, atr=5.0)
+    for key in ("ema20_15m", "ema50_15m", "last_close_15m", "last_low_15m", "last_high_15m", "candles_15m"):
+        indicators.pop(key)
+    result = classify(symbol="BTCUSDT", asset_class="COIN", indicators=indicators, candles_1h=candles)
+    assert result["category"] == CATEGORY_WAIT_LONG
+    assert any("15分钟" in reason for reason in result["reasons"])
+
+
+def test_15m_pullback_break_blocks_ready_even_with_1h_confirmation():
+    candles = _candles(40, 100.0, 0.2)
+    indicators = _indicators(110.0, 108.0, 105.0, atr=5.0)
+    indicators["last_low_15m"] = 90.0
+    result = classify(symbol="BTCUSDT", asset_class="COIN", indicators=indicators, candles_1h=candles)
+    assert result["category"] == CATEGORY_WAIT_LONG
+    assert any("15分钟" in reason for reason in result["reasons"])
+
+
+def test_15m_close_must_reclaim_trigger_not_just_approach_it():
+    candles = _candles(40, 100.0, 0.2)
+    indicators = _indicators(110.0, 108.0, 105.0, atr=5.0)
+    indicators.update({"ema20_15m": 109.0, "ema50_15m": 109.0, "last_low_15m": 109.0,
+                       "last_close_15m": 109.7,
+                       "candles_15m": [{"o": 109.2, "c": 109.7, "h": 109.8, "l": 109.0}]})
+    result = classify(symbol="BTCUSDT", asset_class="COIN", indicators=indicators, candles_1h=candles)
+    assert result["category"] == CATEGORY_WAIT_LONG
+
+
+def test_15m_data_is_collected_and_feeds_pullback_confirmation():
+    from app.services.opportunity_scan.market import collect_market_context
+    import asyncio
+
+    class Market:
+        def __init__(self):
+            self.intervals = []
+
+        async def klines(self, symbol, interval, limit):
+            self.intervals.append(interval)
+            return _candles(60, 100.0, 0.1)
+
+        async def funding_rate(self, symbol):
+            return 0.0
+
+        async def open_interest(self, symbol):
+            return 1.0
+
+    market = Market()
+    data = asyncio.run(collect_market_context(market, "BTCUSDT"))
+    assert "15m" in market.intervals and data["15m"]
+
+
+def test_target1_and_target2_are_never_identical():
+    candles = _candles(40, 100.0, 0.2)
+    indicators = _indicators(110.0, 108.0, 105.0, atr=5.0)
+    indicators["donchian20_1h"] = {"upper": 140.0, "lower": 90.0}
+    result = classify(symbol="XAUUSDT", asset_class="EQUITY", indicators=indicators, candles_1h=candles)
+    assert result["target1"] != result["target2"]
+
+
+def test_xau_commodity_contract_obeys_heat_and_15m_gates():
+    candles = _candles(40, 100.0, 0.2)
+    indicators = _indicators(110.0, 108.0, 105.0, atr=5.0, rsi=72.0)
+    result = classify(symbol="XAUUSDT", asset_class="EQUITY", indicators=indicators, candles_1h=candles)
+    assert result["category"] != CATEGORY_LONG_READY
+    assert any("过热" in reason for reason in result["reasons"])
+
+
+def test_overheat_downgrades_long_and_short():
+    candles = _candles(40, 100.0, 0.2)
+    hot = classify(symbol="QQQUSDT", asset_class="EQUITY",
+                   indicators={**_indicators(110.0, 108.0, 105.0, atr=5.0, rsi=74.0),
+                               "bollinger_position_4h": 0.97}, candles_1h=candles)
+    assert hot["category"] == CATEGORY_PULLBACK_WATCH
+    assert any("过热" in reason for reason in hot["reasons"])
+    short_candles = _candles(40, 200.0, -0.2)
+    cold = classify(symbol="SOXSUSDT", asset_class="EQUITY",
+                    indicators={**_indicators(190.0, 192.0, 195.0, atr=5.0, rsi=28.0),
+                                "bollinger_position_4h": 0.03}, candles_1h=short_candles)
+    assert cold["category"] == CATEGORY_REBOUND_WATCH
+
+
+def test_missing_momentum_indicators_are_observation_only():
+    candles = _candles(40, 100.0, 0.2)
+    indicators = _indicators(110.0, 108.0, 105.0, atr=5.0)
+    indicators["rsi14_4h"] = None
+    result = classify(symbol="BTCUSDT", asset_class="COIN", indicators=indicators, candles_1h=candles)
+    assert result["category"] not in (CATEGORY_LONG_READY, CATEGORY_SHORT_READY)
+    assert any("数据不足" in reason for reason in result["reasons"])
+
+
+def test_correlation_groups_cover_semiconductor_and_nasdaq_names():
+    assert correlation_group("SKHYNIXUSDT") == "semiconductor"
+    assert correlation_group("SOXSUSDT") == "semiconductor"
+    assert correlation_group("SNXXUSDT") == "semiconductor"
+    assert correlation_group("KORUUSDT") == "semiconductor"
+    assert correlation_group("QQQUSDT") == "nasdaq"
+    assert correlation_group("SPCXUSDT") == "nasdaq"
+    grouped = group_ready_signals([
+        {"symbol": "SOXSUSDT", "direction": "short", "confidence": 0.7, "worst_loss": 100.0},
+        {"symbol": "SKHYNIXUSDT", "direction": "short", "confidence": 0.9, "worst_loss": 80.0},
+        {"symbol": "BTCUSDT", "direction": "long", "confidence": 0.8, "worst_loss": 50.0},
+    ])
+    by_lead = {items[0]["symbol"]: items for items in grouped}
+    assert [row["symbol"] for row in by_lead["SKHYNIXUSDT"]] == ["SKHYNIXUSDT", "SOXSUSDT"]
+    assert by_lead["BTCUSDT"][0]["symbol"] == "BTCUSDT"
 
 
 def test_ai_validator_keeps_rules_and_discards_changed_numbers():
@@ -210,12 +358,15 @@ class _FakeMarket:
 async def test_scan_persists_rules_without_ai_and_holds_existing_position(async_client):
     from app.core.database import get_session_factory
     from app.core.security import create_access_token
-    from app.models.domain import AccountOpenOrderSnapshot, TradingAccount, User
+    from app.models.domain import AccountOpenOrderSnapshot, CopyBinding, LeadSource, TradingAccount, User
     from app.services.opportunity_scan import service
 
     async with get_session_factory()() as db:
         user = User(username="scanner", password_hash="unused", role="admin", is_active=True)
         db.add(user)
+        await db.flush()
+        lead = LeadSource(name="scan-lead", portfolio_id="scan-portfolio")
+        db.add(lead)
         await db.flush()
         db.add(TradingAccount(
             owner_user_id=user.id, name="scan-account", exchange="binance", environment="demo",
@@ -225,6 +376,7 @@ async def test_scan_persists_rules_without_ai_and_holds_existing_position(async_
             ]),
         ))
         await db.flush()
+        db.add(CopyBinding(name="scan-binding", lead_id=lead.id, account_id=1))
         db.add(AccountOpenOrderSnapshot(
             account_id=1, fetched_at_ms=1, complete=True, order_count=1,
             orders_json=json.dumps([{"instId": "BTCUSDT", "status": "NEW"}]),
@@ -240,8 +392,98 @@ async def test_scan_persists_rules_without_ai_and_holds_existing_position(async_
         assert scan.status == "ok"
         assert latest and latest["signals"]
         by_symbol = {row["symbol"]: row for row in latest["signals"]}
-        assert by_symbol["BTCUSDT"]["category"] == "long_ready"
+        assert by_symbol["BTCUSDT"]["category"] == "pullback_watch"
+        assert any("真实结构目标" in reason for reason in by_symbol["BTCUSDT"]["reasons"])
         assert any("挂单" in note for note in by_symbol["BTCUSDT"]["riskNotes"])
         assert by_symbol["ETHUSDT"]["category"] == "hold_existing"
         assert by_symbol["NVDAUSDT"]["assetClass"] == "EQUITY"
         assert all(row["aiStatus"] in ("disabled", "no_candidates") for row in latest["signals"])
+
+
+@pytest.mark.asyncio
+async def test_account_context_excludes_accounts_without_enabled_binding(async_client):
+    from app.core.database import get_session_factory
+    from app.models.domain import CopyBinding, LeadSource, TradingAccount, User
+    from app.services.opportunity_scan import service
+
+    async with get_session_factory()() as db:
+        user = User(username="equity-owner", password_hash="unused", role="admin", is_active=True)
+        db.add(user)
+        await db.flush()
+        lead = LeadSource(name="equity-lead", portfolio_id="equity-portfolio")
+        db.add(lead)
+        await db.flush()
+        active = TradingAccount(
+            owner_user_id=user.id, name="active", exchange="binance", environment="demo",
+            encrypted_credentials="", api_key_masked="****", is_enabled=True,
+            usdt_equity=10_000, avail_equity=10_000,
+            positions_json=json.dumps([{"symbol": "BTCUSDT", "posSide": "long", "pos": 1.0}]),
+        )
+        friend = TradingAccount(
+            owner_user_id=user.id, name="friend-disabled", exchange="binance", environment="demo",
+            encrypted_credentials="", api_key_masked="****", is_enabled=True,
+            usdt_equity=50_000, avail_equity=50_000,
+            positions_json=json.dumps([{"symbol": "QQQUSDT", "posSide": "long", "pos": 5.0}]),
+        )
+        db.add_all([active, friend])
+        await db.flush()
+        db.add_all([
+            CopyBinding(name="enabled", lead_id=lead.id, account_id=active.id, is_enabled=True),
+            CopyBinding(name="disabled", lead_id=lead.id, account_id=friend.id, is_enabled=False),
+        ])
+        await db.commit()
+        context = await service._account_context(db)
+
+    assert context["equity"] == pytest.approx(10_000.0)
+    assert "BTCUSDT" in context["positions"]
+    assert "QQQUSDT" not in context["positions"]
+
+
+@pytest.mark.asyncio
+async def test_notify_dedup_and_correlation_aggregation(async_client, monkeypatch):
+    from app.core.database import get_session_factory
+    from app.models.domain import OpportunityScan, OpportunitySignal, utcnow
+    from app.services.opportunity_scan import service
+    from app.services.notifier.service import NotificationService
+    from sqlalchemy import select
+
+    sent: list[str] = []
+    async def fake_dispatch(config, title, message, event_type="info"):
+        sent.append(message)
+        return {"outbox": {"ok": True}}
+
+    monkeypatch.setattr(NotificationService, "dispatch", staticmethod(fake_dispatch))
+    now = utcnow()
+    async with get_session_factory()() as db:
+        from app.models.domain import SystemConfig
+        config = await db.scalar(select(SystemConfig).where(SystemConfig.key == "notifications"))
+        assert config is not None
+        config.value_json = json.dumps({
+            "outbox_enabled": True, "outbox_path": "notifications/opportunity-test.jsonl",
+        })
+        old_scan = OpportunityScan(created_at=now - timedelta(hours=2), trigger="scheduled", status="ok")
+        current = OpportunityScan(created_at=now, trigger="scheduled", status="ok")
+        db.add_all([old_scan, current])
+        await db.flush()
+        db.add(OpportunitySignal(
+            scan_id=old_scan.id, symbol="QQQUSDT", asset_class="EQUITY", category="long_ready",
+            direction="long", trigger_price=100.0, created_at=now - timedelta(hours=2),
+        ))
+        await db.commit()
+        ready = [
+            {"symbol": "SOXSUSDT", "direction": "short", "confidence": 0.7, "trigger_price": 40.0,
+             "stop_price": 42.0, "target1": 35.0, "rr": 2.5, "worst_loss": 100.0,
+             "correlation_hint": "同属半导体板块"},
+            {"symbol": "SKHYNIXUSDT", "direction": "short", "confidence": 0.9, "trigger_price": 200.0,
+             "stop_price": 208.0, "target1": 180.0, "rr": 2.5, "worst_loss": 200.0,
+             "correlation_hint": "同属半导体板块"},
+            {"symbol": "QQQUSDT", "direction": "long", "confidence": 0.8, "trigger_price": 100.2,
+             "stop_price": 98.0, "target1": 106.0, "rr": 2.6, "worst_loss": 150.0},
+        ]
+        await service._notify_ready(db, ready, scan_id=current.id)
+
+    assert len(sent) == 1
+    message = sent[0]
+    assert "SKHYNIXUSDT" in message and "SOXSUSDT" in message
+    assert "同方向相关" in message and "合计最坏亏损 300.00" in message
+    assert "QQQUSDT" not in message

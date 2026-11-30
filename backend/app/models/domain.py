@@ -576,6 +576,8 @@ class NotificationOutbox(Base):
     # 冗余关联键只用于索引定位，证据仍核对原始 payload。
     execution_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
     event_key: Mapped[Optional[str]] = mapped_column(String(160), nullable=True, index=True)
+    # 带单源事件 ID：同一事件的执行结果与风控拦截通知在发送时合并/去重。
+    merge_key: Mapped[Optional[str]] = mapped_column(String(160), nullable=True, index=True)
     status: Mapped[str] = mapped_column(String(16), default="pending", nullable=False, index=True)
     attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     owner_user_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
@@ -595,6 +597,7 @@ def _index_notification_payload(_mapper, _connection, row) -> None:
         payload = json.loads(row.payload)
         row.execution_id = payload.get("execution_id") if type(payload.get("execution_id")) is int else None
         row.event_key = payload.get("event_key") if isinstance(payload.get("event_key"), str) else None
+        row.merge_key = payload.get("merge_key") if isinstance(payload.get("merge_key"), str) else None
         if row.owner_user_id is None and type(payload.get("owner_user_id")) is int:
             row.owner_user_id = payload["owner_user_id"]
         if row.lead_id is None and type(payload.get("lead_id")) is int:
@@ -602,7 +605,7 @@ def _index_notification_payload(_mapper, _connection, row) -> None:
         if row.destination_type is None and isinstance(payload.get("destination_type"), str):
             row.destination_type = payload["destination_type"]
     except (ValueError, TypeError, AttributeError):
-        row.execution_id = row.event_key = None
+        row.execution_id = row.event_key = row.merge_key = None
 
 
 class AuditLog(Base):

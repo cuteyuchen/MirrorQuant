@@ -164,7 +164,7 @@ async def test_binding_ordering_state_is_isolated(workflow):
     assert second_state.review_reason is None and second_state.source_remaining_qty == '1'
 
 
-async def test_partial_update_interval_overlapping_later_applied_event_is_ambiguous(workflow):
+async def test_partial_update_interval_overlapping_later_applied_event_follows_by_completion(workflow):
     snapshot = hidden_snapshot()
     first = opening_order()
     workflow.lead.snapshot_json = json.dumps(snapshot)
@@ -181,12 +181,14 @@ async def test_partial_update_interval_overlapping_later_applied_event_is_ambigu
     workflow.lead.snapshot_json = json.dumps(snapshot)
     await workflow.db.commit()
     await workflow.router.process_lead_events(workflow.db, workflow.lead, [first, second], [], snapshot, [workflow.proxy])
-    assert workflow.adapter.place_order.await_count == 2
+    assert workflow.adapter.place_order.await_count == 3
+    own = await workflow.db.scalar(select(PositionAllocation))
+    assert Decimal(own.owned_qty_exact) == 3
     state = await workflow.db.get(BindingPositionProgress, (workflow.binding.id, 'BTCUSDT', 'LONG'))
-    assert state.review_reason and 'interval' in state.review_reason.lower()
+    assert state.review_reason is None and state.source_remaining_qty == '3'
 
 
-async def test_overlapping_initial_order_intervals_are_not_sorted_by_update_or_id(workflow):
+async def test_overlapping_initial_order_intervals_follow_by_completion_time(workflow):
     snapshot = hidden_snapshot()
     snapshot['openPositions'][0].update(qty=2, qtyExact='2')
     earlier = opening_order()
@@ -195,6 +197,8 @@ async def test_overlapping_initial_order_intervals_are_not_sorted_by_update_or_i
     workflow.lead.snapshot_json = json.dumps(snapshot)
     await workflow.db.commit()
     await workflow.router.process_lead_events(workflow.db, workflow.lead, [earlier, middle], [], snapshot, [workflow.proxy])
-    workflow.adapter.place_order.assert_not_awaited()
+    assert workflow.adapter.place_order.await_count == 2
+    own = await workflow.db.scalar(select(PositionAllocation))
+    assert Decimal(own.owned_qty_exact) == 2
     state = await workflow.db.get(BindingPositionProgress, (workflow.binding.id, 'BTCUSDT', 'LONG'))
-    assert state.review_reason and 'interval' in state.review_reason.lower()
+    assert state.review_reason is None and state.source_remaining_qty == '2'

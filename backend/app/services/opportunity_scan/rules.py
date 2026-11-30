@@ -25,15 +25,21 @@ CORRELATION_GROUPS = {
     "LINK": "crypto_major", "LTC": "crypto_major", "BCH": "crypto_major",
     "NVDA": "semiconductor", "AMD": "semiconductor", "AVGO": "semiconductor", "TSM": "semiconductor",
     "INTC": "semiconductor", "MU": "semiconductor", "ASML": "semiconductor", "QCOM": "semiconductor",
+    "SOXL": "semiconductor", "SOXS": "semiconductor", "SNDK": "semiconductor",
+    "SKHYNIX": "semiconductor", "SKHY": "semiconductor", "SNXX": "semiconductor", "KORU": "semiconductor",
     "AAPL": "us_tech", "MSFT": "us_tech", "GOOGL": "us_tech", "META": "us_tech", "AMZN": "us_tech",
     "TSLA": "us_tech", "NFLX": "us_tech", "COIN": "crypto_equity", "MSTR": "crypto_equity",
     "MARA": "crypto_equity", "RIOT": "crypto_equity", "HOOD": "crypto_equity",
+    "QQQ": "nasdaq", "SPCX": "nasdaq", "SPY": "nasdaq",
+    "XAU": "commodity", "XAG": "commodity", "GOLD": "commodity", "SILVER": "commodity",
 }
 CORRELATION_LABELS = {
     "crypto_major": "同属主流币，价格高度相关",
     "semiconductor": "同属半导体板块",
     "us_tech": "同属美股科技板块",
     "crypto_equity": "同属加密资产相关股票",
+    "nasdaq": "同属纳指相关标的",
+    "commodity": "同属贵金属商品",
 }
 
 
@@ -127,6 +133,22 @@ def donchian(candles: Sequence[Dict[str, float]], period: int = 20) -> Dict[str,
     }
 
 
+def bollinger_position(closes: Sequence[float], period: int = 20, width: float = 2.0) -> Optional[float]:
+    """Where the close sits inside its Bollinger band: 0 at lower, 1 at upper."""
+    if len(closes) < period:
+        return None
+    window = [float(value) for value in closes[-period:]]
+    mean = sum(window) / period
+    variance = sum((value - mean) ** 2 for value in window) / period
+    deviation = math.sqrt(variance)
+    if deviation <= 0:
+        return 0.5
+    lower, upper = mean - width * deviation, mean + width * deviation
+    if upper <= lower:
+        return 0.5
+    return (float(closes[-1]) - lower) / (upper - lower)
+
+
 def volume_ratio(candles: Sequence[Dict[str, float]], lookback: int = 20) -> Optional[float]:
     if len(candles) < lookback + 1:
         return None
@@ -153,10 +175,12 @@ def _jump_suspect(candles: Sequence[Dict[str, float]]) -> bool:
     return max(gaps) > 0.25 and max(gaps) > median * 8.0
 
 
-def compute_indicators(candles_4h: Sequence[Dict[str, float]], candles_1h: Sequence[Dict[str, float]]) -> Dict[str, Any]:
+def compute_indicators(candles_4h: Sequence[Dict[str, float]], candles_1h: Sequence[Dict[str, float]],
+                       candles_15m: Optional[Sequence[Dict[str, float]]] = None) -> Dict[str, Any]:
     c4 = [float(c["c"]) for c in candles_4h]
     c1 = [float(c["c"]) for c in candles_1h]
-    return {
+    c15 = [float(c["c"]) for c in candles_15m] if candles_15m else []
+    indicators = {
         "ema20_4h": calc_ema(c4, 20),
         "ema50_4h": calc_ema(c4, 50),
         "ema200_4h": calc_ema(c4, 200),
@@ -169,11 +193,23 @@ def compute_indicators(candles_4h: Sequence[Dict[str, float]], candles_1h: Seque
         "atr14_1h": calc_atr(candles_1h, 14),
         "atr14_4h": calc_atr(candles_4h, 14),
         "donchian20_1h": donchian(candles_1h, 20),
+        "donchian20_4h": donchian(candles_4h, 20),
+        "bollinger_position_4h": bollinger_position(c4, 20, 2.0),
         "volume_ratio_1h": volume_ratio(candles_1h, 20),
         "jump_suspect_4h": _jump_suspect(candles_4h),
         "last_close_4h": c4[-1] if c4 else None,
         "last_close_1h": c1[-1] if c1 else None,
     }
+    if c15:
+        indicators.update({
+            "ema20_15m": calc_ema(c15, 20),
+            "ema50_15m": calc_ema(c15, 50),
+            "last_close_15m": c15[-1],
+            "last_low_15m": float(candles_15m[-1]["l"]) if candles_15m else None,
+            "last_high_15m": float(candles_15m[-1]["h"]) if candles_15m else None,
+            "candles_15m": list(candles_15m)[-12:],
+        })
+    return indicators
 
 
 def derive_direction(indicators: Dict[str, Any]) -> str:
@@ -202,6 +238,75 @@ def _confirmed_1h(direction: str, indicators: Dict[str, Any]) -> bool:
     return False
 
 
+def _confirmed_15m(direction: str, indicators: Dict[str, Any], trigger: Optional[float] = None) -> bool:
+    """Pullback/rebound confirmation on closed 15m candles.
+
+    Long: price held above support/EMA20 and closed back above the trigger.
+    Short: price failed at resistance/EMA20 and closed back below the trigger.
+    The latest closed 15m bar must reclaim the trigger, not merely approach
+    it. Missing 15m data is never treated as confirmation.
+    """
+    price = _positive(indicators.get("last_close_15m"))
+    ema20 = _positive(indicators.get("ema20_15m"))
+    ema50 = _positive(indicators.get("ema50_15m"))
+    trigger = _positive(trigger) or _positive(indicators.get("last_close_1h"))
+    low = _positive(indicators.get("last_low_15m"))
+    high = _positive(indicators.get("last_high_15m"))
+    if not price or not ema20 or not trigger:
+        return False
+    candles = indicators.get("candles_15m") or []
+    if direction == "long":
+        held = (low is None or low >= ema20 * 0.999) and price >= ema20
+        # Require the latest closed bar to reclaim the trigger from below.
+        latest = candles[-1] if candles else {}
+        recovering = not candles or float(latest.get("c", price)) > float(latest.get("o", price))
+        return held and price >= trigger and recovering
+    if direction == "short":
+        held = (high is None or high <= ema20 * 1.001) and price <= ema20
+        latest = candles[-1] if candles else {}
+        fading = not candles or float(latest.get("c", price)) < float(latest.get("o", price))
+        return held and price <= trigger and fading
+    return False
+
+
+def overheat_reason(direction: str, indicators: Dict[str, Any], *, pullback_confirmed: bool) -> Optional[str]:
+    """Return a downgrade reason when 4h momentum is stretched.
+
+    Missing RSI/Bollinger/Donchian values are data-insufficient, not a pass:
+    callers must also require all indicators before declaring ready.
+    """
+    rsi = _finite(indicators.get("rsi14_4h"))
+    boll = _finite(indicators.get("bollinger_position_4h"))
+    don = indicators.get("donchian20_4h") or {}
+    price = _positive(indicators.get("last_close_4h"))
+    upper = _positive(don.get("upper"))
+    lower = _positive(don.get("lower"))
+    if direction == "long":
+        near_high = bool(price and upper and price >= upper * 0.997)
+        if (rsi is not None and rsi >= 70) or (boll is not None and boll >= 0.95) or (near_high and not pullback_confirmed):
+            return "4小时动量过热（RSI/布林/20周期高点），降为回踩观察"
+    elif direction == "short":
+        near_low = bool(price and lower and price <= lower * 1.003)
+        if (rsi is not None and rsi <= 30) or (boll is not None and boll <= 0.05) or (near_low and not pullback_confirmed):
+            return "4小时动量过热（RSI/布林/20周期低点），降为反抽观察"
+    return None
+
+
+def _momentum_ready(direction: str, indicators: Dict[str, Any]) -> bool:
+    """All overheat inputs must exist; absence means insufficient data."""
+    rsi = _finite(indicators.get("rsi14_4h"))
+    boll = _finite(indicators.get("bollinger_position_4h"))
+    don = indicators.get("donchian20_4h") or {}
+    price = _positive(indicators.get("last_close_4h"))
+    if rsi is None or boll is None or not price:
+        return False
+    if direction == "long":
+        return bool(_positive(don.get("upper")))
+    if direction == "short":
+        return bool(_positive(don.get("lower")))
+    return False
+
+
 def _nearest_levels(direction: str, indicators: Dict[str, Any], candles: Sequence[Dict[str, float]]) -> Dict[str, Optional[float]]:
     price = _positive(indicators.get("last_close_1h")) or _positive(indicators.get("last_close_4h"))
     don = indicators.get("donchian20_1h") or {}
@@ -211,17 +316,32 @@ def _nearest_levels(direction: str, indicators: Dict[str, Any], candles: Sequenc
     highs = [float(c["h"]) for c in prior[-40:]]
     lows = [float(c["l"]) for c in prior[-40:]]
     if direction == "long":
-        # Target one must be a structural high beyond the trigger. A Donchian
-        # upper edge at or below price is not a target, so let the plan fall
-        # back to an ATR-based objective rather than emit an impossible RR.
-        candidates = [level for level in (upper, max(highs) if highs else None) if level and price and level > price * 1.001]
-        return {"target1": min(candidates) if candidates else None, "target2": max(highs) if highs else None,
+        # Target one must be a structural high beyond the trigger. Never
+        # manufacture a target from risk distance; absent structure means no RR.
+        candidates = []
+        if upper and price and upper > price * 1.001:
+            candidates.append((upper, "1小时20周期通道上沿"))
+        if highs and price and max(highs) > price * 1.001:
+            candidates.append((max(highs), "1小时40根K线前高"))
+        candidates.sort(key=lambda item: item[0])
+        target1 = candidates[0][0] if candidates else None
+        second = [level for level in (max(highs) if highs else None, upper) if level and target1 and level > target1 * 1.0001]
+        return {"target1": target1, "target1_source": candidates[0][1] if candidates else None,
+                "target2": max(second) if second else None,
                 "structure_stop": min(lows[-20:]) if len(lows) >= 20 else (min(lows) if lows else None)}
     if direction == "short":
-        candidates = [level for level in (lower, min(lows) if lows else None) if level and price and level < price * 0.999]
-        return {"target1": max(candidates) if candidates else None, "target2": min(lows) if lows else None,
+        candidates = []
+        if lower and price and lower < price * 0.999:
+            candidates.append((lower, "1小时20周期通道下沿"))
+        if lows and price and min(lows) < price * 0.999:
+            candidates.append((min(lows), "1小时40根K线前低"))
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        target1 = candidates[0][0] if candidates else None
+        second = [level for level in (min(lows) if lows else None, lower) if level and target1 and level < target1 * 0.9999]
+        return {"target1": target1, "target1_source": candidates[0][1] if candidates else None,
+                "target2": min(second) if second else None,
                 "structure_stop": max(highs[-20:]) if len(highs) >= 20 else (max(highs) if highs else None)}
-    return {"target1": None, "target2": None, "structure_stop": None}
+    return {"target1": None, "target1_source": None, "target2": None, "structure_stop": None}
 
 
 def build_plan(
@@ -245,24 +365,34 @@ def build_plan(
         atr_stop = price - atr * 1.5
         stop = min(structure_stop, atr_stop) if structure_stop else atr_stop
         risk_per_unit = price - stop
-        target1 = levels.get("target1") or (price + risk_per_unit * 1.8)
-        target2 = levels.get("target2") or (price + risk_per_unit * 3.0)
-        target2 = max(target2, target1)
+        target1 = _positive(levels.get("target1"))
+        target2 = _positive(levels.get("target2"))
+        if target1 is None:
+            target2 = None
+        elif target2 is not None and target2 <= target1 * 1.0001:
+            target2 = None
     else:
         atr_stop = price + atr * 1.5
         stop = max(structure_stop, atr_stop) if structure_stop else atr_stop
         risk_per_unit = stop - price
-        target1 = levels.get("target1") or (price - risk_per_unit * 1.8)
-        target2 = levels.get("target2") or (price - risk_per_unit * 3.0)
-        target2 = min(target2, target1)
-    rr = abs((target1 - price) / risk_per_unit) if risk_per_unit > 0 else None
+        target1 = _positive(levels.get("target1"))
+        target2 = _positive(levels.get("target2"))
+        if target1 is None:
+            target2 = None
+        elif target2 is not None and target2 >= target1 * 0.9999:
+            target2 = None
+    rr = abs((target1 - price) / risk_per_unit) if target1 and risk_per_unit > 0 else None
     worst_loss = equity * risk_pct / 100.0 if equity > 0 else None
-    notional = (worst_loss / (risk_per_unit / price)) if worst_loss and risk_per_unit > 0 and price > 0 else None
+    notional = (worst_loss / (risk_per_unit / price)) if worst_loss and target1 and risk_per_unit > 0 and price > 0 else None
     reasons = [
         f"4小时收盘价 {price:.6g} 位于 EMA20/50 的{'上方' if direction == 'long' else '下方'}",
         f"止损取结构位与 1.5×ATR 的{'较低' if direction == 'long' else '较高'}者",
-        f"目标一为近端{'压力' if direction == 'long' else '支撑'}，目标二为趋势位",
     ]
+    if target1:
+        source = levels.get("target1_source") or "真实结构位"
+        reasons.append(f"目标一来自{source} {target1:.6g}，未使用风险倍数倒推")
+    else:
+        reasons.append(f"触发{'上方' if direction == 'long' else '下方'}没有可用的真实结构目标，盈亏比置空，不得判可开")
     return {
         "price": _round(price), "trigger_price": _round(trigger), "stop_price": _round(stop),
         "target1": _round(target1), "target2": _round(target2), "rr": _round(rr, 4),
@@ -291,6 +421,7 @@ def classify(
     held_side: Optional[str] = None,
     funding_rate: Optional[float] = None,
     api_error: Optional[str] = None,
+    data_error: Optional[str] = None,
     risk_pct: float = 1.0,
 ) -> Dict[str, Any]:
     """Return a rule result. All numeric plan fields originate here."""
@@ -302,13 +433,18 @@ def classify(
         "data_quality": "ok", "reasons": [], "invalidations": [], "risk_notes": [],
     }
     if api_error:
-        base["reasons"] = [f"行情接口失败：{api_error}"]
+        base["reasons"] = [f"行情接口失败：{data_error or api_error}"]
         base["data_quality"] = "error"
+        return base
+    market_price = _positive(indicators.get("last_close_1h")) or _positive(indicators.get("last_close_4h"))
+    if market_price is None:
+        base["data_quality"] = "error"
+        base["reasons"] = ["行情数据缺失：未取得已收线现价（无数据）"]
         return base
     if held_side:
         base["direction"] = held_side.lower()
         base["category"] = CATEGORY_HOLD
-        base["price"] = _round(indicators.get("last_close_1h") or indicators.get("last_close_4h"))
+        base["price"] = _round(market_price)
         base["confidence"] = 0.5
         base["reasons"] = ["账户已有该标的持仓，只给止损跟随提示，不给加仓结论"]
         base["risk_notes"] = ["按当前结构位或 ATR 地板跟随止损，不新增仓位"]
@@ -325,6 +461,7 @@ def classify(
         quality_reasons.append(f"资金费率绝对值过高（{float(funding_rate) * 100:.3f}%），信号降级")
     if direction == "neutral":
         base["category"] = CATEGORY_EXCLUDED
+        base["price"] = _round(indicators.get("last_close_1h") or indicators.get("last_close_4h"))
         base["reasons"] = quality_reasons + ["4小时收盘未形成 EMA20/50 同向排列"]
         return base
 
@@ -333,6 +470,7 @@ def classify(
         base[key] = plan.get(key)
     base["reasons"] = quality_reasons + list(plan.get("reasons") or [])
     confirmed = _confirmed_1h(direction, indicators)
+    pullback_confirmed = _confirmed_15m(direction, indicators, plan.get("trigger_price"))
     rr = _finite(plan.get("rr"))
     volume = _finite(indicators.get("volume_ratio_1h"))
     if base["data_quality"] == "suspect":
@@ -346,7 +484,20 @@ def classify(
         base["reasons"].append(f"盈亏比 {rr:.2f} 低于 1.5，不得判可开" if rr is not None else "无法计算盈亏比，不得判可开")
         base["invalidations"] = ["目标一与止损距离改善、盈亏比达到 1.5 以上前不执行"]
         return base
-    if confirmed:
+    if not _momentum_ready(direction, indicators):
+        base["category"] = CATEGORY_PULLBACK_WATCH if direction == "long" else CATEGORY_REBOUND_WATCH
+        base["confidence"] = 0.3
+        base["reasons"].append("RSI/布林/20周期高低点数据不足，按数据不足处理为观察")
+        base["invalidations"] = ["补齐 4 小时动量指标前不判可开"]
+        return base
+    heat = overheat_reason(direction, indicators, pullback_confirmed=pullback_confirmed)
+    if heat:
+        base["category"] = CATEGORY_PULLBACK_WATCH if direction == "long" else CATEGORY_REBOUND_WATCH
+        base["confidence"] = 0.3
+        base["reasons"].append(heat)
+        base["invalidations"] = ["动量回落或出现有效回踩/反抽确认前不追价"]
+        return base
+    if confirmed and pullback_confirmed:
         base["category"] = CATEGORY_LONG_READY if direction == "long" else CATEGORY_SHORT_READY
         base["confidence"] = min(0.95, 0.55 + min(rr, 4.0) * 0.08 + (0.08 if (volume or 0) >= 1.2 else 0.0))
         strong = (volume or 0.0) >= 1.2 and base["confidence"] >= 0.8
@@ -360,8 +511,12 @@ def classify(
     else:
         base["category"] = CATEGORY_WAIT_LONG if direction == "long" else CATEGORY_WAIT_SHORT
         base["confidence"] = 0.45
-        base["reasons"].append("1小时收盘尚未确认关键位，等待触发")
-        base["invalidations"] = ["1小时收盘重新跌回/升破 EMA20 与 EMA50 的确认区间"]
+        if not confirmed:
+            base["reasons"].append("1小时收盘尚未确认关键位，等待触发")
+            base["invalidations"] = ["1小时收盘重新跌回/升破 EMA20 与 EMA50 的确认区间"]
+        else:
+            base["reasons"].append("缺少15分钟回踩/反抽确认，等待确认后再判可开")
+            base["invalidations"] = ["15分钟收盘收回触发区并守住结构位前不执行"]
     if volume is not None:
         base["reasons"].append(f"1小时量比 {volume:.2f}")
     return base
@@ -374,3 +529,26 @@ def summarize_category_counts(signals: Iterable[Dict[str, Any]]) -> Dict[str, in
         if category in counts:
             counts[category] += 1
     return counts
+
+
+def correlation_group(symbol: str) -> Optional[str]:
+    base = symbol.upper()
+    for suffix in ("USDT", "USDC", "BUSD", "FDUSD", "PERP"):
+        if base.endswith(suffix):
+            base = base[:-len(suffix)]
+            break
+    return CORRELATION_GROUPS.get(base)
+
+
+def group_ready_signals(ready: Iterable[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
+    """Group same-direction correlated ready signals; strongest leads each group."""
+    groups: Dict[tuple[str, str], List[Dict[str, Any]]] = {}
+    for item in ready:
+        group = correlation_group(str(item.get("symbol") or "")) or f"symbol:{item.get('symbol')}"
+        groups.setdefault((group, str(item.get("direction") or "neutral")), []).append(item)
+    result = []
+    for items in groups.values():
+        items.sort(key=lambda row: float(row.get("confidence") or 0.0), reverse=True)
+        result.append(items)
+    result.sort(key=lambda items: float(items[0].get("confidence") or 0.0), reverse=True)
+    return result
