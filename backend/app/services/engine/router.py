@@ -3022,7 +3022,9 @@ class CopyRouter:
                         try:
                             bal = await get_collateral_balance(adapter, instruments.get(inst_id))
                         except Exception as exc:
-                            account.status, account.last_error = "error", redact_proxy_userinfo(str(exc))[:400]
+                            if not _is_rate_limit_error(exc):
+                                account.status = "error"
+                            account.last_error = redact_proxy_userinfo(str(exc))[:400]
                             position_side = source.get("positionSide") or str(source.get("side", "")).upper()
                             side = source.get("side") if "_closed" not in batch else ("SELL" if position_side == "LONG" else "BUY")
                             delivery.state = "PENDING"

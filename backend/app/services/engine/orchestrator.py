@@ -1069,7 +1069,8 @@ class EngineOrchestrator:
                 "assetBalances": getattr(bal, "asset_balances", {}),
             }
         except Exception as exc:
-            account.status = "error"
+            if not _is_rate_limit_error(exc):
+                account.status = "error"
             account.last_error = redact_proxy_userinfo(str(exc))[:480]
             await db.commit()
             return {"ok": False, "error": account.last_error}
