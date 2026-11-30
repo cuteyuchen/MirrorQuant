@@ -2064,6 +2064,8 @@ class CopyRouter:
         品种跳过，避免中途混账；余额取不到的候选品种留到下一轮重试，
         已认领的不重复认领。
         """
+        await db.refresh(binding)
+        await db.refresh(account)
         if not binding.is_enabled or not account.is_enabled:
             return []
         try:
@@ -2241,6 +2243,8 @@ class CopyRouter:
         的品种本轮跳过，避免认领与成交确认重复记账；不在带单员交易集合
         内的标的不认领（孤儿仓仍由链路监控处理）。
         """
+        await db.refresh(binding)
+        await db.refresh(account)
         if not binding.is_enabled or not account.is_enabled:
             return []
         if not binding.adopt_existing_positions:
