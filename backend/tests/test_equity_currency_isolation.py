@@ -13,7 +13,7 @@ from app.api.accounts import _account_out, test_account_connectivity as connecti
 from app.core.database import _apply_sqlite_migrations, get_session_factory
 from app.core.time_util import BEIJING_TZ
 from app.models.domain import ExecutionRecord, PositionAllocation, TradingAccount
-from app.services.adapters.base import BalanceInfo
+from app.services.adapters.base import BalanceInfo, ExchangeAPIError
 from app.services.engine.equity import collateral_available, equity_baseline, observe_equity, risk_state
 from app.services.engine.orchestrator import EngineOrchestrator
 from app.services.engine.risk import RiskEngine
@@ -259,6 +259,20 @@ async def test_missing_previously_observed_usdc_fails_closed_in_breaker(trading)
     assert trading.binding.circuit_breaker_tripped
     assert trading.account.status == "error"
     assert "missing" in trading.account.last_error
+
+
+async def test_rate_limited_collateral_check_does_not_trip_or_mark_account_error(trading):
+    trading.account.status = "connected"
+    trading.account.last_error = None
+    trading.binding.enable_circuit_breaker = True
+    trading.binding.circuit_breaker_tripped = False
+    adapter = SimpleNamespace(
+        get_usdt_balance=AsyncMock(side_effect=ExchangeAPIError("binance", "-1003", "Too many requests"))
+    )
+    assert not await EngineOrchestrator()._check_account_equity(trading.db, trading.binding, trading.account, adapter)
+    assert trading.binding.circuit_breaker_tripped is False
+    assert trading.account.status == "connected"
+    assert trading.account.last_error is None
 
 
 def test_zero_legacy_baselines_can_initialize_without_guessing_currency():

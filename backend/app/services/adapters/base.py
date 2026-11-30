@@ -512,7 +512,8 @@ class BaseExchangeAdapter(ABC):
                 pass
         if not math.isfinite(delay):
             delay = 1.0
-        deadline = time.monotonic() + max(1.0, delay) + random.uniform(0.05, 0.25)
+        # IP 级限流按分钟窗口恢复；短冷却只会反复撞限并放大日志与封禁风险。
+        deadline = time.monotonic() + max(30.0, delay) + random.uniform(0.05, 0.25)
         key = self._rate_limit_key(auth)
         self._rate_limit_until[key] = max(self._rate_limit_until.get(key, 0), deadline)
 

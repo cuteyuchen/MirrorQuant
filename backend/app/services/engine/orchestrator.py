@@ -58,6 +58,21 @@ SLOT_COPY_LINK_TEMPLATE = (
     "https://www.binance.com/zh-CN/copy-trading/lead-details/{portfolio_id}?timeRange=30D&isSmartFilter=true"
 )
 SLOT_MIN_COPY_FALLBACK = "300"
+_RATE_LIMIT_CODES = frozenset({"-1003", "-1015", "429", "RATE_LIMITED"})
+
+
+def _is_rate_limit_error(exc: BaseException) -> bool:
+    code = str(getattr(exc, "code", "") or "")
+    if code in _RATE_LIMIT_CODES:
+        return True
+    text = str(exc).lower()
+    return (
+        "too many requests" in text
+        or "rate_limited" in text
+        or "exchange cooldown active" in text
+        or "[-1003]" in text
+        or "[-1015]" in text
+    )
 
 
 def _parse_copy_count(value: Any) -> Optional[int]:
@@ -513,9 +528,15 @@ class EngineOrchestrator:
                             instruments=instruments, resilience_cfg=resilience_cfg,
                         )
                     await db.commit()
-                except Exception:
+                except Exception as exc:
                     await db.rollback()
-                    logger.exception("Risk monitor failed for binding %s", binding_id)
+                    if _is_rate_limit_error(exc):
+                        logger.warning(
+                            "Risk monitor deferred for binding %s: exchange rate limit",
+                            binding_id,
+                        )
+                    else:
+                        logger.exception("Risk monitor failed for binding %s", binding_id)
 
         await asyncio.gather(*(check_binding(binding_id) for binding_id in binding_ids))
 
@@ -575,11 +596,15 @@ class EngineOrchestrator:
             # 抵押品检查失败只在熔断开关打开时闩锁：开关关闭即“全跟到底”，一次瞬时
             # 余额失败不得永久停掉开仓；逐笔风控门仍会在数据确实无效时拦单。
             # 失败原因记 warning（不记 traceback/ERROR），避免触发日志监控的硬异常，
-            # 同时下次再发生时日志里能找到原文。
+            # 同时下次再发生时日志里能找到原文。交易所限流是瞬时退避信号：
+            # 不闩锁、不把账户打成 error，下一轮冷却后自动重试。
             logger.warning(
                 "Collateral balance check failed for binding %s: %s",
                 binding.id, redact_proxy_userinfo(str(exc))[:400],
             )
+            if _is_rate_limit_error(exc):
+                await db.commit()
+                return False
             if getattr(binding, "enable_circuit_breaker", True):
                 binding.circuit_breaker_tripped = True
                 binding.circuit_breaker_reason = "Invalid exchange collateral balance; entries suspended"
