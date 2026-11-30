@@ -1904,6 +1904,11 @@ class CopyRouter:
         都写审计记录注明依据；部分成交（filled < target）不转，
         避免把未完成的出场记成已完成。
         """
+        # _position_ordering 提交后对象属性已过期；同步访问会触发 MissingGreenlet。
+        await db.refresh(account)
+        await db.refresh(binding)
+        for delivery in deliveries:
+            await db.refresh(delivery)
         try:
             stored_positions = json.loads(account.positions_json or "[]")
         except (ValueError, TypeError):
@@ -1996,6 +2001,9 @@ class CopyRouter:
         放行只是清掉 REVIEW 标记，不下单、不改账；重处理时证据
         若仍坏，排序检查会再次立起结论并重新挂起。
         """
+        await db.refresh(binding)
+        for delivery in deliveries:
+            await db.refresh(delivery)
         for delivery in deliveries:
             if delivery.state != "PENDING" or delivery.exit_progress != "REVIEW_REQUIRED":
                 continue
@@ -2919,6 +2927,8 @@ class CopyRouter:
                     await self._reconcile_review_deliveries(
                         db, binding, lead, account, adapter, instruments, all_deliveries, notify_cfg)
                     await self._unpark_review_deliveries(db, binding, all_deliveries, ordering)
+                    for delivery in all_deliveries:
+                        await db.refresh(delivery)
                     deliveries = [delivery for delivery in all_deliveries if delivery.state != "APPLIED"]
                     # Recover inventory immediately after each pending source event from
                     # the current snapshot and the chronological suffix of known events.
