@@ -1804,16 +1804,18 @@ class CopyRouter:
                 for other_key, other_start, other_end, other_open_leg in intervals:
                     if source_key == other_key or max(start, other_start) > min(end, other_end):
                         continue
-                    # Concurrent open orders have overlapping lifetimes but
-                    # distinct completion times; their fills are commutative
-                    # in inventory and are ordered by end time / source
-                    # sequence. Close overlaps stay blocked unless both fills
-                    # completed in the same millisecond (commutative, proven
-                    # by the inventory check below): distinct-time overlapping
-                    # closes cannot prove which reduction belonged to which
-                    # cycle step. Mixed legs and equal open completions are
-                    # likewise ambiguous.
-                    if open_leg != other_open_leg or (end == other_end) == open_leg:
+                    # Concurrent orders have overlapping lifetimes but
+                    # distinct completion times; same-leg fills are
+                    # commutative in inventory and are ordered by end time /
+                    # source sequence. Overlapping closes commute the same
+                    # way opens do: the snapshot inventory check below proves
+                    # the combined reduction, and deterministic sequence
+                    # processing cannot change the final close target.
+                    # Mixed legs and equal open completions stay blocked:
+                    # an open interleaved with a close changes which cycle
+                    # step a reduction belongs to, and equal opens have no
+                    # completion order at all.
+                    if open_leg != other_open_leg or (open_leg and end == other_end):
                         state.review_reason = "Overlapping source intervals cannot prove causal ordering"
                 intervals.append((source_key, start, end, open_leg))
                 prior_by_source[source_key] = end

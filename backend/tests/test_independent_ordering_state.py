@@ -53,6 +53,29 @@ async def test_same_batch_reductions_with_trustworthy_order_finish_at_one(tradin
     assert len(simulation.orders) == 6
 
 
+async def test_overlapping_close_intervals_follow_by_completion_time(trading, monkeypatch):
+    simulation, engine, other = await prepare_simulation(trading, monkeypatch)
+    for opening in range(4):
+        simulation.event('BUY')
+        await engine.sync_lead(trading.db, trading.lead, proxies=[])
+    simulation.event('SELL', '2')
+    simulation.event('SELL', '1')
+    # 两笔减仓的订单存续区间重叠、完成时刻不同：同向减仓在库存上可交换，
+    # 快照库存校验能证明合计减仓量，不应再被顺序证据拦截。
+    simulation.history[-2]['orderTime'] = simulation.now - 1500
+    simulation.history[-2]['orderUpdateTime'] = simulation.now - 1000
+    simulation.history[-1]['orderTime'] = simulation.now - 1200
+    simulation.history[-1]['orderUpdateTime'] = simulation.now - 500
+    await engine.sync_lead(trading.db, trading.lead, proxies=[])
+    state = await trading.db.get(BindingPositionProgress, (trading.binding.id, 'BTCUSDT', 'LONG'))
+    own = await trading.db.scalar(select(PositionAllocation).where(PositionAllocation.binding_id == trading.binding.id))
+    assert Decimal(own.owned_qty_exact) == 1 and simulation.physical == 6 and other.owned_qty_exact == '2'
+    assert [Decimal(order['quantity']) for order in simulation.orders.values()] == [1, 1, 1, 1, 2, 1]
+    assert state.source_remaining_qty == '1' and state.review_reason is None
+    assert not (await trading.db.scalars(select(ExecutionRecord).where(
+        ExecutionRecord.status == 'BLOCKED_SOURCE_ORDERING'))).all()
+
+
 @pytest.mark.parametrize('timestamp_kind', ['equal', 'missing', 'zero', 'future', 'reversed_update', 'malformed', 'boolean'])
 async def test_unprovable_ordering_blocks_before_any_mutation(workflow, timestamp_kind):
     snapshot = hidden_snapshot()
