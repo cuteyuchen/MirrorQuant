@@ -283,6 +283,7 @@ class BindingCreate(CamelModel):
     slippage_action: Optional[str] = Field(default=None, pattern="^(block|limit)$")
     limit_order_ttl_sec: Optional[int] = Field(default=None, ge=10, le=3600)
     adopt_existing_positions: bool = True
+    build_better_entry_positions: bool = False
     adopt_tolerance_pct: float = Field(default=10.0, ge=0.0, le=100.0)
     tp_sl_mode: str = Field(default="follow_lead", pattern="^(follow_lead|independent|hybrid_guard)$")
     enable_stop_loss: bool = False
@@ -320,6 +321,7 @@ class BindingUpdate(UpdateModel):
     slippage_action: Optional[str] = Field(default=None, pattern="^(block|limit)$")
     limit_order_ttl_sec: Optional[int] = Field(default=None, ge=10, le=3600)
     adopt_existing_positions: Optional[bool] = None
+    build_better_entry_positions: Optional[bool] = None
     adopt_tolerance_pct: Optional[float] = Field(default=None, ge=0.0, le=100.0)
     tp_sl_mode: Optional[str] = Field(default=None, pattern="^(follow_lead|independent|hybrid_guard)$")
     enable_stop_loss: Optional[bool] = None
@@ -356,6 +358,7 @@ class RiskDefaults(CamelModel):
     slippage_action: Literal["block", "limit"] = "block"
     limit_order_ttl_sec: int = Field(default=120, ge=10, le=3600)
     adopt_existing_positions: StrictBool = True
+    build_better_entry_positions: StrictBool = False
     adopt_tolerance_pct: float = Field(default=10.0, ge=0.0, le=100.0)
     tp_sl_mode: Literal["follow_lead", "independent", "hybrid_guard"] = "follow_lead"
     enable_stop_loss: StrictBool = False

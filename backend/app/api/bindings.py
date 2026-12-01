@@ -92,6 +92,7 @@ def _serialize_binding(
         "adoptExistingPositions": getattr(b, "adopt_existing_positions", True),
         "adoptTolerancePct": getattr(b, "adopt_tolerance_pct", 10.0),
         "adoptionCompleted": getattr(b, "adoption_completed", False),
+        "buildBetterEntryPositions": getattr(b, "build_better_entry_positions", False),
         "pendingDebtUsd": round(total_debt, 2),
         "debts": [
             {"symbol": d.symbol, "positionSide": d.position_side, "pendingUsd": round(d.pending_usd, 2)}
@@ -223,6 +224,7 @@ async def create_binding(
         slippage_action=payload.slippage_action,
         limit_order_ttl_sec=payload.limit_order_ttl_sec,
         adopt_existing_positions=payload.adopt_existing_positions,
+        build_better_entry_positions=payload.build_better_entry_positions,
         adopt_tolerance_pct=payload.adopt_tolerance_pct,
         tp_sl_mode=payload.tp_sl_mode,
         enable_stop_loss=payload.enable_stop_loss,
@@ -285,8 +287,11 @@ async def update_binding(
         binding.symbol_blacklist_json = json.dumps(sorted(requested))
     if "symbol_map" in data:
         binding.symbol_map_json = json.dumps(data.pop("symbol_map") or {})
+    _better_was = bool(getattr(binding, "build_better_entry_positions", False))
     for k, v in data.items():
         setattr(binding, k, v)
+    if not _better_was and getattr(binding, "build_better_entry_positions", False):
+        binding.better_entry_evaluated = False
     RiskEngine.clear_disabled_loss_breaker(binding)
 
     await record_audit(db, "UPDATE_BINDING", "binding", str(binding.id), f"Updated binding {binding.name}", current_user, request)

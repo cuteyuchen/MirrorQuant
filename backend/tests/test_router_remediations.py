@@ -729,6 +729,11 @@ async def test_unproven_exit_is_deferred_without_breaker_and_retries(trading, so
     await t.db.commit()
     exchange = OfflineExchange()
     await execute_batch(t, exchange, source_proven=False)
+    if source_state == "stale":
+        # 订单流全平证据（带单员剩余 0 + 本地库存）成立时，过期快照不再无限推迟全平。
+        assert len(exchange.orders) == 1 and own.owned_qty == 0
+        assert delivery.state == "APPLIED"
+        return
     assert exchange.orders == [] and own.owned_qty == 1
     record = await t.db.scalar(select(ExecutionRecord))
     assert record.status == "DEFERRED_SOURCE_UNPROVEN"
@@ -804,7 +809,12 @@ async def test_unsubmitted_source_exit_retries_after_restart_in_real_delivery_lo
     await t.router.process_lead_events(t.db, t.lead, orders, [], snapshot, [t.proxy])
     monkeypatch.setattr(t.db, "commit", commit)
     monkeypatch.setattr(t.router, "_validate_exit_source", validate)
-    assert changed and exchange.orders == []
+    assert changed
+    # 订单流全平证据成立时，提交边界的快照过期不再推迟平仓单。
+    assert len(exchange.orders) == 1
+    delivery_done = await t.db.scalar(select(BindingDelivery).where(BindingDelivery.binding_id == t.binding.id))
+    assert delivery_done.state == "APPLIED"
+    return
     intent = await t.db.scalar(select(OrderIntent))
     delivery = await t.db.scalar(select(BindingDelivery).where(BindingDelivery.binding_id == t.binding.id))
     assert intent.state == "REJECTED" and intent.filled_qty == "0" and intent.exchange_order_id is None
@@ -1007,3 +1017,89 @@ async def test_crash_after_exchange_fill_before_commit_recovers_without_resend(t
         assert result.fill_sz == 1 and len(exchange.orders) == 1
         allocation = await db.scalar(select(PositionAllocation).where(PositionAllocation.binding_id == binding_id))
         assert allocation.owned_qty == 1
+
+
+async def test_breaker_disabled_never_trips_and_missing_fill_price_not_counted(trading):
+    t = trading
+    t.binding.enable_circuit_breaker = False
+    t.binding.consecutive_failures = 4
+    await t.db.commit()
+    exchange = OfflineExchange()
+    exchange.ensure_leverage.return_value = False
+    await execute_batch(t, exchange, side="BUY", remaining=1)
+    assert t.binding.consecutive_failures == 4 and not t.binding.circuit_breaker_tripped
+    # 缺成交价自愈类失败不计数（熔断开启时同样不计数）。
+    t.binding.enable_circuit_breaker = True
+    await t.router._handle_order_failure(
+        t.db, t.binding, t.lead, t.account, "BTCUSDT", "BTCUSDT", "SELL", "LONG",
+        "CLOSE_LONG", 1, 100, 100, "Close order error: Missing fill price for x", {}, {})
+    assert t.binding.consecutive_failures == 4 and not t.binding.circuit_breaker_tripped
+
+
+async def test_better_entry_execution_recheck_skips_worse_price(trading):
+    t = trading
+    exchange = OfflineExchange()
+    # 买入可成交价 100 不优于带单员均价 100，执行复核跳过。
+    await execute_batch(t, exchange, side="BUY", remaining=1, batch_fields={"_better_entry": True})
+    assert exchange.orders == []
+    record = await t.db.scalar(select(ExecutionRecord))
+    assert record.status == "SKIPPED_BETTER_ENTRY"
+
+
+def _better_snapshot(side, avg):
+    snapshot = current_snapshot(side)
+    snapshot["openPositions"] = [{
+        "symbol": "BTCUSDT", "positionSide": side, "qty": 1, "qtyExact": "1", "avgEntry": avg,
+    }]
+    return snapshot
+
+
+async def test_better_entry_builds_long_at_better_price_once(trading):
+    t = trading
+    t.binding.build_better_entry_positions = True
+    await t.db.commit()
+    exchange = OfflineExchange()
+    exchange.get_positions.return_value = []
+    exchange.get_usdt_balance = AsyncMock(return_value=SimpleNamespace(eq=1000, avail_eq=1000, cash_bal=1000, upl=0, currency="USDT"))
+    snapshot = _better_snapshot("LONG", 110)
+    await t.router._build_better_entry_positions(
+        t.db, t.binding, t.lead, t.account, exchange, {"BTCUSDT": t.spec}, snapshot,
+        1000, {}, {}, {})
+    assert len(exchange.orders) == 1 and t.binding.better_entry_evaluated
+    await t.router._build_better_entry_positions(
+        t.db, t.binding, t.lead, t.account, exchange, {"BTCUSDT": t.spec}, snapshot,
+        1000, {}, {}, {})
+    assert len(exchange.orders) == 1
+
+
+async def test_better_entry_skips_long_at_worse_price_and_existing_position(trading):
+    t = trading
+    t.binding.build_better_entry_positions = True
+    await t.db.commit()
+    exchange = OfflineExchange()
+    exchange.get_positions.return_value = []
+    exchange.get_usdt_balance = AsyncMock(return_value=SimpleNamespace(eq=1000, avail_eq=1000, cash_bal=1000, upl=0, currency="USDT"))
+    await t.router._build_better_entry_positions(
+        t.db, t.binding, t.lead, t.account, exchange, {"BTCUSDT": t.spec},
+        _better_snapshot("LONG", 90), 1000, {}, {}, {})
+    assert exchange.orders == [] and t.binding.better_entry_evaluated
+    # 已有实盘仓跳过建仓。
+    t.binding.better_entry_evaluated = False
+    exchange.get_positions.return_value = [t.pos]
+    await t.router._build_better_entry_positions(
+        t.db, t.binding, t.lead, t.account, exchange, {"BTCUSDT": t.spec},
+        _better_snapshot("LONG", 110), 1000, {}, {}, {})
+    assert exchange.orders == []
+
+
+async def test_better_entry_builds_short_at_better_price(trading):
+    t = trading
+    t.binding.build_better_entry_positions = True
+    await t.db.commit()
+    exchange = OfflineExchange()
+    exchange.get_positions.return_value = []
+    exchange.get_usdt_balance = AsyncMock(return_value=SimpleNamespace(eq=1000, avail_eq=1000, cash_bal=1000, upl=0, currency="USDT"))
+    await t.router._build_better_entry_positions(
+        t.db, t.binding, t.lead, t.account, exchange, {"BTCUSDT": t.spec},
+        _better_snapshot("SHORT", 90), 1000, {}, {}, {})
+    assert len(exchange.orders) == 1

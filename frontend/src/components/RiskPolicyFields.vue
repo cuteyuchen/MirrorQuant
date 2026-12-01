@@ -15,7 +15,7 @@ type SelectKey = "order_mode" | "slippage_action" | "tp_sl_mode";
 type Group = { title: string | null; switches: (keyof typeof RISK_SWITCHES)[]; selects: SelectKey[]; numbers: (keyof typeof RISK_RULES)[] };
 // 默认风控页按功能分区展示；绑定表单的 section 模式保持原有单区内容不变。
 const ALL_GROUPS: Group[] = [
-  { title: "riskGroup.execution", switches: ["adopt_existing_positions"], selects: ["order_mode", "slippage_action"],
+  { title: "riskGroup.execution", switches: ["adopt_existing_positions", "build_better_entry_positions"], selects: ["order_mode", "slippage_action"],
     numbers: ["max_slippage_pct", "max_spread_pct", "ioc_offset_pct", "limit_order_ttl_sec", "adopt_tolerance_pct"] },
   { title: "riskGroup.leverage", switches: ["enable_leverage_cap"], selects: [],
     numbers: ["max_total_leverage", "max_single_leverage", "max_instrument_leverage"] },
@@ -27,7 +27,7 @@ const ALL_GROUPS: Group[] = [
 const groups = computed<Group[]>(() => {
   if (props.section === "all") return ALL_GROUPS;
   const switches = (Object.keys(RISK_SWITCHES) as (keyof typeof RISK_SWITCHES)[])
-    .filter(key => props.section === "execution" ? ["adopt_existing_positions"].includes(key) :
+    .filter(key => props.section === "execution" ? ["adopt_existing_positions", "build_better_entry_positions"].includes(key) :
       props.section === "risk" ? ["enable_circuit_breaker", "enable_leverage_cap"].includes(key) :
       props.section === "protection" && ["enable_stop_loss", "enable_take_profit", "enable_trailing_stop"].includes(key));
   const selects: SelectKey[] = props.section === "execution" ? ["order_mode", "slippage_action"] :

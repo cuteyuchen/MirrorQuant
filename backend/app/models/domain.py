@@ -350,6 +350,9 @@ class CopyBinding(Base):
     adopt_tolerance_pct: Mapped[float] = mapped_column(Float, default=10.0, nullable=False)
     # 认领评估只在基线期自动跑一次；评估失败（交易所不可达）时保持 False，下一轮重试。
     adoption_completed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # 仅在价格优于带单员成本时建立存量仓位；评估完成持久化，避免重复建仓。
+    build_better_entry_positions: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    better_entry_evaluated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(

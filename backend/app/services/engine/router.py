@@ -1007,8 +1007,10 @@ class CopyRouter:
                 saved_required = bool(saved_snapshot)
                 if not (is_routable_snapshot(admission_snapshot) and snapshot_is_current(
                         admission_snapshot, saved_snapshot)):
-                    # 出场快照失效仍是证据延期，不计为真实下单失败。
-                    if order["reduce_only"]:
+                    # 出场快照失效仍是证据延期，不计为真实下单失败；订单流已证明离场时放行。
+                    if order["reduce_only"] and db.info.get("exit_orderflow_proof"):
+                        pass
+                    elif order["reduce_only"]:
                         raise SourceExitUnproven("Source exit snapshot expired, superseded or incomparable before submission")
                     raise RuntimeError("Lead snapshot expired, superseded or incomparable before submission")
             if not order["reduce_only"]:
@@ -1048,9 +1050,16 @@ class CopyRouter:
                     saved_snapshot = json.loads(admission_lead.snapshot_json or "{}")
                 except (ValueError, TypeError):
                     saved_snapshot = None
-                if not ((saved_snapshot or not saved_required) and
-                        is_routable_snapshot(admission_snapshot) and
-                        snapshot_is_current(admission_snapshot, saved_snapshot)):
+                _boundary_ok = (saved_snapshot or not saved_required) and is_routable_snapshot(
+                    admission_snapshot) and snapshot_is_current(admission_snapshot, saved_snapshot)
+                if not _boundary_ok and intent.reduce_only and source_evidence is not None:
+                    # 提交边界快照刚过期时按订单流证据复核，全平证据成立则放行。
+                    try:
+                        await self._validate_exit_source(db, binding, account, *source_evidence)
+                        _boundary_ok = bool(db.info.get("exit_orderflow_proof"))
+                    except Exception:
+                        _boundary_ok = False
+                if not (intent.reduce_only and db.info.get("exit_orderflow_proof")) and not _boundary_ok:
                     intent.state = "REJECTED"
                     if intent.reduce_only:
                         await self._mark_unsubmitted_source_exit(db, intent)
@@ -1790,6 +1799,7 @@ class CopyRouter:
 
     async def _validate_exit_source(self, db, binding, account, lead, payload, allocation,
                                     source_snapshot=None, saved_snapshot_required=False):
+        db.info["exit_orderflow_proof"] = False
         await db.refresh(allocation)
         await db.refresh(binding)
         if (allocation.account_id != account.id or binding.account_id != account.id or
@@ -1805,10 +1815,15 @@ class CopyRouter:
             raise SourceExitUnproven("Source exit persisted observation disappeared")
         snapshot = source_snapshot if source_snapshot is not None else (admission[1] if admission is not None else saved)
         observed = snapshot_observed_ms(snapshot)
-        if not (is_routable_snapshot(snapshot) and snapshot_is_current(snapshot, saved)):
-            raise SourceExitUnproven("Source exit observation is stale or incomparable")
+        if observed is None:
+            _meta = snapshot.get("openPositionsMeta") or {}
+            _raw = _meta.get("asOf") or (snapshot.get("meta") or {}).get("generatedAt")
+            observed = int(_raw) if isinstance(_raw, (int, float)) and _raw > 0 else None
+        # 快照门失败先不抛：订单流证据（离场腿身份、区间、带单员剩余量）
+        # 能证明离场时放行，避免 complete=false 时全平被无限推迟。
+        gate_failed = not (is_routable_snapshot(snapshot) and snapshot_is_current(snapshot, saved))
         if observed is None or not 0 <= int(time.time() * 1000) - observed <= 30000:
-            raise SourceExitUnproven("Source exit lacks a fresh observation")
+            gate_failed = True
         if "_closed" not in payload and source_batch_interval(payload, observed) is None:
             raise SourceExitUnproven("Source exit timestamps are inconsistent")
         delivery = db.info.get("delivery")
@@ -1845,6 +1860,22 @@ class CopyRouter:
                 (opened is None or ("_closed" in payload and not interval[0] <= opened < interval[1]) or
                  ("_closed" not in payload and interval[0] <= opened))):
             raise SourceExitUnproven("Source exit cycle or interval is unprovable")
+        if gate_failed:
+            leg_active = active.get(f"{source['symbol']}_{position_side}", Decimal("0"))
+            saved_active = {f"{p['symbol']}_{p['positionSide']}": exact(p.get("qtyExact", p.get("qty")) or 0)
+                            for p in (saved.get("openPositions") or []) if isinstance(p, dict)}
+            proven = self._owned_qty(allocation) > 0 and (
+                "_closed" in payload or leg_active <= 0
+                or "_lead_remaining_qty" in payload or "_lead_remaining_qty" in source) and (
+                saved_active.get(f"{source['symbol']}_{position_side}", Decimal("0")) <= 0
+                or "_lead_remaining_qty" in payload)
+            _saved_asof = (saved.get("openPositionsMeta") or {}).get("asOf")
+            comparable = isinstance(_saved_asof, (int, float)) and _saved_asof > 0
+            fresh_enough = comparable and observed is not None and 0 <= int(time.time() * 1000) - observed <= 300000 and (
+                observed - interval[1] <= 300000)
+            if not (proven and fresh_enough):
+                raise SourceExitUnproven("Source exit observation is stale or incomparable")
+            db.info["exit_orderflow_proof"] = True
         if delivery is not None:
             rows = (await db.scalars(select(BindingDelivery).where(
                 BindingDelivery.binding_id == binding.id).order_by(
@@ -1854,7 +1885,7 @@ class CopyRouter:
             source = payload.get("_closed") or payload
             position = (source.get("symbol"), source.get("positionSide") or str(source.get("side") or "").upper())
             state = states.get(position)
-            if state is not None and (state.review_reason or
+            if state is not None and not db.info.get("exit_orderflow_proof") and (state.review_reason or
                     (state.source_time_ms >= interval[1] and state.source_event_id != delivery.source_event_id)):
                 delivery.exit_progress = "REVIEW_REQUIRED"
                 await db.commit()
@@ -2187,6 +2218,100 @@ class CopyRouter:
         has_delivery = await db.scalar(select(BindingDelivery.binding_id).where(
             BindingDelivery.binding_id == binding.id).limit(1))
         return has_delivery is None
+
+    async def _build_better_entry_positions(
+        self, db: AsyncSession, binding: CopyBinding, lead: LeadSource, account: TradingAccount,
+        adapter: BaseExchangeAdapter, instruments: Dict[str, Any], snapshot: Dict[str, Any],
+        lead_margin_balance: float, notify_cfg: Dict[str, Any], resilience_cfg: Dict[str, Any],
+        risk_defaults_cfg: Dict[str, Any],
+    ) -> None:
+        """仅在价格优于带单员成本时建立存量仓位：基线后评估一次，持久化完成状态。"""
+        await db.refresh(binding)
+        if not getattr(binding, "build_better_entry_positions", False) or getattr(
+                binding, "better_entry_evaluated", False):
+            return
+        if not binding.is_enabled or not account.is_enabled or not is_routable_snapshot(snapshot):
+            return
+        symbol_map = json.loads(binding.symbol_map_json or "{}")
+        whitelist = json.loads(binding.symbol_whitelist_json or "[]")
+        blacklist = json.loads(binding.symbol_blacklist_json or "[]")
+        try:
+            bal = await get_collateral_balance(adapter)
+            positions = await adapter.get_positions()
+        except Exception:
+            return
+        physical = {(p.inst_id, p.pos_side) for p in positions if p.pos > 0}
+        allocations = (await db.scalars(select(PositionAllocation).where(
+            PositionAllocation.binding_id == binding.id))).all()
+        owned_legs = {(a.inst_id, a.pos_side) for a in allocations if self._owned_qty(a) > 0}
+        pending_intents = (await db.scalars(select(OrderIntent).where(
+            OrderIntent.binding_id == binding.id,
+            OrderIntent.state.in_(("SUBMITTING", "UNKNOWN"))))).all()
+        busy_legs = {(i.inst_id, i.pos_side) for i in pending_intents}
+        pending_deliveries = (await db.scalars(select(BindingDelivery).where(
+            BindingDelivery.binding_id == binding.id, BindingDelivery.state == "PENDING"))).all()
+        for d in pending_deliveries:
+            try:
+                p = json.loads(d.payload_json)
+            except (ValueError, TypeError):
+                continue
+            src = p.get("_closed") or p
+            busy_legs.add((src.get("symbol"), str(src.get("positionSide") or "").lower()))
+        deferred = False
+        for entry in snapshot.get("openPositions") or []:
+            if not isinstance(entry, dict):
+                continue
+            symbol = entry.get("symbol")
+            position_side = str(entry.get("positionSide") or "").upper()
+            if not symbol or position_side not in ("LONG", "SHORT"):
+                continue
+            if not RiskEngine.check_symbol_filter(symbol, whitelist, blacklist).allowed:
+                continue
+            inst_id, supported = adapter.resolve_symbol(symbol, instruments, symbol_map)
+            if not supported:
+                continue
+            local_pos_side = "long" if position_side == "LONG" else "short"
+            if (inst_id, local_pos_side) in physical or (inst_id, local_pos_side) in owned_legs:
+                continue
+            if (inst_id, local_pos_side) in busy_legs or (symbol, local_pos_side) in busy_legs:
+                continue
+            lead_qty = exact(entry.get("qtyExact", entry.get("qty")) or 0)
+            lead_avg = exact(entry.get("avgEntry") or 0)
+            if lead_qty <= 0 or lead_avg <= 0:
+                deferred = True
+                continue
+            try:
+                book = await adapter.get_orderbook(inst_id, depth=5)
+            except Exception:
+                deferred = True
+                continue
+            executable = exact(book.asks[0][0]) if position_side == "LONG" and book.asks else (
+                exact(book.bids[0][0]) if position_side == "SHORT" and book.bids else Decimal("0"))
+            if executable <= 0:
+                deferred = True
+                continue
+            better = executable < lead_avg if position_side == "LONG" else executable > lead_avg
+            if not better:
+                continue
+            now_ms = snapshot_observed_ms(snapshot) or int(time.time() * 1000)
+            batch = {
+                "symbol": symbol,
+                "side": "BUY" if position_side == "LONG" else "SELL",
+                "positionSide": position_side,
+                "qty": float(lead_qty), "qtyExact": format_exact(lead_qty),
+                "avgPrice": float(lead_avg), "notional": float(lead_qty * lead_avg),
+                "startTime": now_ms, "endTime": now_ms, "_source_time_ms": now_ms, "_better_entry": True,
+                "_lead_remaining_qty": float(lead_qty),
+            }
+            await self._execute_batch_for_binding(
+                db, binding, lead, account, adapter, batch, lead_margin_balance,
+                {f"{symbol}_{position_side}": lead_qty}, bal.eq, positions, instruments,
+                bool(await self._get_config(db, "global_kill_switch", False)), notify_cfg,
+                resilience_cfg, risk_defaults_cfg)
+            positions = await adapter.get_positions()
+        if not deferred:
+            binding.better_entry_evaluated = True
+            await db.commit()
 
     async def _adopt_matching_positions(
         self, db: AsyncSession, binding: CopyBinding, lead: LeadSource, account: TradingAccount,
@@ -3035,6 +3160,17 @@ class CopyRouter:
                             logger.warning("Manual position adoption deferred for binding %s: exchange rate limit", binding.id)
                         else:
                             logger.exception("Manual position adoption deferred for binding %s", binding.id)
+                    if binding.baseline_seeded and getattr(binding, "build_better_entry_positions", False) and not getattr(
+                            binding, "better_entry_evaluated", False):
+                        try:
+                            await self._build_better_entry_positions(
+                                db, binding, lead, account, adapter, instruments, snapshot,
+                                lead_margin_balance, notify_cfg, resilience_cfg, risk_defaults_cfg)
+                        except Exception as exc:
+                            if _is_rate_limit_error(exc):
+                                logger.warning("Better-entry build deferred for binding %s: exchange rate limit", binding.id)
+                            else:
+                                logger.exception("Better-entry build deferred for binding %s", binding.id)
                     completed = (await db.scalars(select(BindingDelivery).where(
                         BindingDelivery.binding_id == binding.id, BindingDelivery.state == "APPLIED"))).all()
                     for previous in completed:
@@ -3080,10 +3216,16 @@ class CopyRouter:
                         else:
                             inventory[leg] = inventory.get(leg, Decimal("0")) + quantity
                     for delivery in deliveries:
-                        if not is_routable_snapshot(snapshot):
-                            break
-                        await db.commit()
                         batch = json.loads(delivery.payload_json)
+                        if not is_routable_snapshot(snapshot):
+                            _src = batch.get("_closed") or batch
+                            _is_exit = "_closed" in batch or not is_open_leg(
+                                _src.get("side"), _src.get("positionSide") or str(_src.get("side") or "").upper())
+                            _proven_close = _is_exit and remaining_by_event.get(
+                                delivery.source_event_id, Decimal("1")) == 0
+                            if not _proven_close:
+                                break
+                        await db.commit()
                         source = batch.get("_closed") or batch
                         symbol_map = json.loads(binding.symbol_map_json or "{}")
                         inst_id, supported = adapter.resolve_symbol(source["symbol"], instruments, symbol_map)
@@ -3215,7 +3357,29 @@ class CopyRouter:
                         await db.commit()
                         if not await self.reconcile_pending_orders(db, account, adapter, instruments):
                             break
+                        _is_exit_delivery = "_closed" in batch or not is_open_leg(
+                            source.get("side"), source.get("positionSide") or str(source.get("side") or "").upper())
+                        if delivery.state == "APPLIED" and _is_exit_delivery and remaining_by_event.get(
+                                delivery.source_event_id, Decimal("1")) == 0:
+                            # 全平完成：同腿更早的待处理微小离场事件被吸收，不再逐笔堵路。
+                            for earlier in deliveries:
+                                if earlier.source_sequence >= delivery.source_sequence or earlier.state == "APPLIED":
+                                    continue
+                                _p = json.loads(earlier.payload_json)
+                                _s = _p.get("_closed") or _p
+                                if (_s.get("symbol"), _s.get("positionSide") or str(_s.get("side") or "").upper()) != (
+                                        source.get("symbol"), source.get("positionSide") or str(source.get("side") or "").upper()):
+                                    continue
+                                if "_closed" not in _p and is_open_leg(_s.get("side"), _s.get("positionSide")):
+                                    continue
+                                earlier.state, earlier.exit_progress = "APPLIED", "SUPERSEDED"
+                                earlier.exit_remaining_qty = "0"
+                                earlier.exit_superseded_by = delivery.source_event_id
+                            await db.commit()
                         if delivery.state != "APPLIED":
+                            # 离场事件被延期时继续处理后续事件，全平不得被微小减仓堵住。
+                            if _is_exit_delivery:
+                                continue
                             break
                     # 公开带单员仓位差额快路：订单流滞后约 2 分钟，快照持仓
                     # 增加时直接跟单。快路自身失败不影响本轮已处理的部分。
@@ -3510,6 +3674,18 @@ class CopyRouter:
         # Use only the executable side; substituting the lead price would fabricate
         # zero drift on an unavailable book. Zero is rejected and safely recorded.
         ref_px = best_ask if order_side == "buy" else best_bid
+        if batch.get("_better_entry"):
+            # 优价建仓执行复核：可成交价必须严格优于带单员均价，不用滑点容忍放行。
+            better = ref_px > 0 and lead_avg_px > 0 and (
+                ref_px < lead_avg_px if order_side == "buy" else ref_px > lead_avg_px)
+            if not better:
+                await self._record_execution(
+                    db, binding, lead, account, symbol, inst_id, side, ps, action,
+                    "SKIPPED_BETTER_ENTRY", lead_qty, lead_avg_px, lead_notional,
+                    my_price=ref_px,
+                    details=f"Executable price {ref_px} is not better than lead entry {lead_avg_px}",
+                    notify_cfg=notify_cfg)
+                return
 
         # Every opening must pass, including batches with missing timestamps.
         # 生效滑点三件套：跟单设置优先，未设置时回退全局 risk_defaults。
@@ -3783,7 +3959,7 @@ class CopyRouter:
             if not supported or (mapped, allocation.inst_id, allocation.pos_side) != (pos.inst_id, pos.inst_id, pos.pos_side):
                 raise SourceExitUnproven("Source exit instrument or allocation leg changed")
             await self._validate_exit_source(db, binding, account, *source_evidence)
-        unresolved = (await db.scalars(select(BindingPositionProgress).where(
+        unresolved = [] if db.info.get("exit_orderflow_proof") else (await db.scalars(select(BindingPositionProgress).where(
             BindingPositionProgress.binding_id == binding.id,
             BindingPositionProgress.position_side == pos.pos_side.upper(),
             BindingPositionProgress.review_reason.is_not(None)))).all()
@@ -3879,6 +4055,8 @@ class CopyRouter:
             px=None, reduce_only=True, td_mode=account.margin_mode, retry_terminal=True,
             source_evidence=source_evidence)
         fill_sz, fill_px = res.fill_sz, res.avg_px
+        if fill_sz > 0:
+            binding.consecutive_failures = 0
         await self._record_execution(db, binding, lead, account, pos.symbol, pos.inst_id,
             order_side.upper(), pos.pos_side.upper(), action, "EXECUTED" if fill_sz > 0 else "UNFILLED",
             lead_qty, lead_price, lead_notional, my_qty=fill_sz, my_price=fill_px,
@@ -3928,11 +4106,17 @@ class CopyRouter:
         resilience_cfg: Dict[str, Any],
         status: str = "FAILED",
     ) -> None:
-        binding.consecutive_failures = (binding.consecutive_failures or 0) + 1
-        max_fail = int(resilience_cfg.get("max_consecutive_failures", 5))
-        if binding.consecutive_failures >= max_fail:
-            binding.circuit_breaker_tripped = True
-            binding.circuit_breaker_reason = f"Consecutive order failures ({binding.consecutive_failures}/{max_fail})"
+        # 缺成交价后由对账自愈的执行不计失败；熔断关闭时不计数、不触发闩锁。
+        if "Missing fill price" not in err_msg:
+            if getattr(binding, "enable_circuit_breaker", False):
+                binding.consecutive_failures = (binding.consecutive_failures or 0) + 1
+                max_fail = int(resilience_cfg.get("max_consecutive_failures", 5))
+                if binding.consecutive_failures >= max_fail:
+                    binding.circuit_breaker_tripped = True
+                    binding.circuit_breaker_reason = f"Consecutive order failures ({binding.consecutive_failures}/{max_fail})"
+            else:
+                binding.circuit_breaker_tripped = False
+                binding.circuit_breaker_reason = None
         await self._record_execution(
             db, binding, lead, account, symbol, inst_id, side, ps, action,
             status, lead_qty, lead_avg_px, lead_notional,

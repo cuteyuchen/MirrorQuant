@@ -35,7 +35,7 @@ export const SLIPPAGE_ACTIONS = ["block", "limit"] as const;
 export const TP_SL_MODES = ["follow_lead", "independent", "hybrid_guard"] as const;
 export const RISK_SWITCHES = {
   enable_circuit_breaker: "risk.circuitBreaker", enable_leverage_cap: "risk.leverageCap",
-  adopt_existing_positions: "set.adoptExisting",
+  adopt_existing_positions: "set.adoptExisting", build_better_entry_positions: "set.buildBetterEntry",
   enable_stop_loss: "set.enableSl", enable_take_profit: "set.enableTp", enable_trailing_stop: "set.enableTs",
 } as const;
 export const RISK_FIELD_GROUPS = {
@@ -51,7 +51,7 @@ export const DEFAULT_RISK: RiskSettings = {
   max_single_leverage: 4, max_instrument_leverage: 20, max_drawdown_pct: 30,
   daily_max_loss_pct: 10, max_slippage_pct: 1, max_spread_pct: 0.3, ioc_offset_pct: 0.5,
   order_mode: "ioc_then_market", slippage_action: "block", limit_order_ttl_sec: 120,
-  adopt_existing_positions: true, adopt_tolerance_pct: 10,
+  adopt_existing_positions: true, adopt_tolerance_pct: 10, build_better_entry_positions: false,
   tp_sl_mode: "follow_lead", enable_stop_loss: false,
   stop_loss_pct: 5, enable_take_profit: false, take_profit_pct: 10,
   enable_trailing_stop: false, trailing_callback_pct: 2, hard_stop_loss_pct: 15,
@@ -68,7 +68,7 @@ export const BINDING_RISK_FIELDS = {
   daily_max_loss_pct: "dailyMaxLossPct", max_slippage_pct: "maxSlippagePct", max_spread_pct: "maxSpreadPct",
   ioc_offset_pct: "iocOffsetPct", order_mode: "orderMode", tp_sl_mode: "tpSlMode",
   slippage_action: "slippageAction", limit_order_ttl_sec: "limitOrderTtlSec",
-  adopt_existing_positions: "adoptExistingPositions", adopt_tolerance_pct: "adoptTolerancePct",
+  adopt_existing_positions: "adoptExistingPositions", adopt_tolerance_pct: "adoptTolerancePct", build_better_entry_positions: "buildBetterEntryPositions",
   enable_stop_loss: "enableStopLoss", stop_loss_pct: "stopLossPct", enable_take_profit: "enableTakeProfit",
   take_profit_pct: "takeProfitPct", enable_trailing_stop: "enableTrailingStop",
   trailing_callback_pct: "trailingCallbackPct", hard_stop_loss_pct: "hardStopLossPct",
