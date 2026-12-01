@@ -248,15 +248,16 @@ onActivated(() => { void load(false); });
             </div>
 
             <dl class="grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
-              <div class="rounded-lg bg-background/40 px-2 py-1.5"><dt class="text-muted">{{ t("opp.trigger") }}</dt><dd class="font-mono tabular-nums">{{ planNumber(signal.triggerPrice) }}</dd></div>
-              <div class="rounded-lg bg-background/40 px-2 py-1.5"><dt class="text-muted">{{ t("opp.stop") }}</dt><dd class="font-mono tabular-nums">{{ planNumber(signal.stopPrice) }}</dd></div>
-              <div class="rounded-lg bg-background/40 px-2 py-1.5"><dt class="text-muted">{{ t("opp.target1") }}</dt><dd class="font-mono tabular-nums">{{ planNumber(signal.target1) }}</dd></div>
-              <div class="rounded-lg bg-background/40 px-2 py-1.5"><dt class="text-muted">{{ t("opp.target2") }}</dt><dd class="font-mono tabular-nums">{{ planNumber(signal.target2) }}</dd></div>
+              <div class="rounded-lg bg-background/40 px-2 py-1.5"><dt class="text-muted">{{ signal.category === "wait_long" || signal.category === "wait_short" ? t("opp.waitPrice") : t("opp.trigger") }}</dt><dd class="font-mono tabular-nums" :class="signal.category === 'wait_long' || signal.category === 'wait_short' ? 'font-semibold text-warning' : ''">{{ planNumber(signal.triggerPrice) }}</dd></div>
+              <div class="rounded-lg bg-background/40 px-2 py-1.5"><dt class="text-muted">{{ t("opp.stop") }}</dt><dd class="font-mono font-bold tabular-nums text-danger">{{ planNumber(signal.stopPrice) }}</dd></div>
+              <div class="rounded-lg bg-background/40 px-2 py-1.5"><dt class="text-muted">{{ t("opp.target1") }}</dt><dd class="font-mono font-bold tabular-nums text-success">{{ planNumber(signal.target1) }}</dd></div>
+              <div class="rounded-lg bg-background/40 px-2 py-1.5"><dt class="text-muted">{{ t("opp.target2") }}</dt><dd class="font-mono font-bold tabular-nums text-success">{{ planNumber(signal.target2) }}</dd></div>
               <div class="rounded-lg bg-background/40 px-2 py-1.5"><dt class="text-muted">{{ t("opp.rr") }}</dt><dd class="font-mono tabular-nums">{{ planNumber(signal.rr, "rr") }}</dd></div>
               <div class="rounded-lg bg-background/40 px-2 py-1.5"><dt class="text-muted">{{ t("opp.notional") }}</dt><dd class="font-mono tabular-nums">{{ planNumber(signal.suggestedNotional, "usd") }}</dd></div>
               <div class="rounded-lg bg-background/40 px-2 py-1.5"><dt class="text-muted">{{ t("opp.worstLoss") }}</dt><dd class="font-mono tabular-nums">{{ planNumber(signal.worstLoss, "usd") }}</dd></div>
               <div class="rounded-lg bg-background/40 px-2 py-1.5"><dt class="text-muted">{{ t("opp.price") }}</dt><dd class="font-mono tabular-nums">{{ planNumber(signal.price) }}</dd></div>
             </dl>
+            <p v-if="signal.category === 'wait_long' || signal.category === 'wait_short'" class="rounded-lg border border-warning/40 bg-warning/10 px-2.5 py-1.5 text-xs font-semibold text-warning">{{ t("opp.waitHint") }}</p>
 
             <div class="grid gap-2 text-xs sm:grid-cols-3">
               <div class="rounded-lg border border-border/50 bg-background/35 p-2.5 space-y-1">
