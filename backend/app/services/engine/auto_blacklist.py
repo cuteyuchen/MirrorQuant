@@ -19,7 +19,7 @@ from typing import Any, Iterable, Optional, Sequence
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.domain import AutoBlacklistEntry, CopyBinding, LeadSource, PositionAllocation, TradingAccount, utcnow
+from app.models.domain import AutoBlacklistEntry, CopyBinding, LeadSource, OrderIntent, PositionAllocation, TradingAccount, utcnow
 
 logger = logging.getLogger("mirrorquant.auto_blacklist")
 
@@ -118,6 +118,14 @@ def _inst_id(item: Any) -> str:
     return _field(item, "inst_id", "instId", "symbol")
 
 
+def _order_id(item: Any) -> str:
+    return _field(
+        item,
+        "exchange_order_id", "order_id", "orderId", "ord_id", "ordId",
+        "client_order_id", "clientOrderId", "clOrdId", "cl_ord_id",
+    ).strip()
+
+
 def _display_symbol(item: Any) -> str:
     """Prefer the lead-style symbol (BTCUSDT), not the exchange contract id."""
     return _field(item, "symbol", "inst_id", "instId").strip().upper()
@@ -132,6 +140,7 @@ def compute_auto_blacklist_changes(
     open_orders: Sequence[Any],
     allocations: Sequence[PositionAllocation],
     lead_positions: Sequence[Any] = (),
+    engine_order_ids: Iterable[str] = (),
 ) -> AutoBlacklistDecision:
     """Compute one reconciliation step without touching the database.
 
@@ -182,10 +191,17 @@ def compute_auto_blacklist_changes(
         if sides & lead_sides.get(key, set())
     }
 
+    # Orders the copy engine itself placed are not manual exposure: a resting
+    # copy order has no allocation until it fills, and counting it here would
+    # blacklist the very symbol the engine is following.
+    engine_ids = {str(item).strip() for item in engine_order_ids if str(item).strip()}
+
     pending: dict[str, str] = {}
     for order in open_orders:
         inst_id = _inst_id(order)
         if not inst_id or _is_reduce_only(order):
+            continue
+        if _order_id(order) and _order_id(order) in engine_ids:
             continue
         key = _symbol_key(inst_id)
         if key:
@@ -326,6 +342,16 @@ async def reconcile_auto_blacklist(
                 if isinstance(raw_positions, list):
                     lead_positions = raw_positions
 
+    intent_rows = list((await db.scalars(select(OrderIntent).where(
+        OrderIntent.account_id == account.id,
+    ))).all())
+    engine_order_ids = {
+        str(value).strip()
+        for row in intent_rows
+        for value in (row.exchange_order_id, row.id)
+        if value and str(value).strip()
+    }
+
     decisions = compute_auto_blacklist_changes(
         enabled=True,
         current_blacklist=_parse_symbols(binding.symbol_blacklist_json),
@@ -334,5 +360,6 @@ async def reconcile_auto_blacklist(
         open_orders=open_orders,
         allocations=allocations,
         lead_positions=lead_positions,
+        engine_order_ids=engine_order_ids,
     )
     return await apply_auto_blacklist_changes(db, binding, decisions=decisions)

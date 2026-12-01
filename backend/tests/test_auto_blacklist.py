@@ -19,8 +19,8 @@ def _pos(inst_id, qty, side="long"):
     return SimpleNamespace(inst_id=inst_id, symbol=inst_id, pos=qty, pos_side=side)
 
 
-def _order(inst_id):
-    return SimpleNamespace(inst_id=inst_id, symbol=inst_id)
+def _order(inst_id, order_id=None):
+    return SimpleNamespace(inst_id=inst_id, symbol=inst_id, order_id=order_id)
 
 
 def test_unowned_position_is_added():
@@ -115,6 +115,24 @@ def test_auto_entry_kept_while_order_pending():
         positions=[], open_orders=[_order("VELVETUSDT")], allocations=[],
     )
     assert d.remove == ()
+
+
+def test_engine_pending_order_is_not_added():
+    d = compute_auto_blacklist_changes(
+        enabled=True, current_blacklist=[], auto_entries=[],
+        positions=[], open_orders=[_order("1000PEPEUSDT", order_id="64670883637")],
+        allocations=[], engine_order_ids={"64670883637"},
+    )
+    assert d.add == () and d.remove == ()
+
+
+def test_engine_pending_order_does_not_keep_entry():
+    d = compute_auto_blacklist_changes(
+        enabled=True, current_blacklist=["1000PEPEUSDT"], auto_entries=["1000PEPEUSDT"],
+        positions=[], open_orders=[_order("1000PEPEUSDT", order_id="64670883637")],
+        allocations=[], engine_order_ids={"64670883637"},
+    )
+    assert d.remove == ("1000PEPEUSDT",)
 
 
 def test_disabled_switch_no_changes():
