@@ -213,6 +213,86 @@ describe("跟单看板", () => {
     expect(JSON.stringify(lead)).not.toContain("must-not-leak");
     expect(lead.positions?.find(position => position.symbol === "BTCUSDC")?.markPrice).toBeNull();
   });
+
+  it("含禁用绑定时仅渲染启用绑定卡片，且忽略禁用绑定的警示底色", () => {
+    const baseLead = mockBoard.leads![0];
+    const basePos = baseLead.positions![0];
+    const enabledAligned = { ...basePos.mine![0], bindingId: 11, accountName: "Paper Alpha", bindingEnabled: true, state: "aligned" as const, reason: null };
+    const enabledPartial = { ...basePos.mine![0], bindingId: 12, accountName: "Main Futures", bindingEnabled: true, state: "partial" as const, reason: "INSUFFICIENT_MARGIN" };
+    const disabledBlocked = { ...basePos.mine![1], bindingId: 99, accountName: "Friend M", bindingEnabled: false, state: "blocked" as const, reason: "BINDING_DISABLED" };
+    const disabledPartial = { ...basePos.mine![1], bindingId: 98, accountName: "Friend N", bindingEnabled: false, state: "partial" as const, reason: "INSUFFICIENT_MARGIN" };
+    const lead = {
+      ...baseLead,
+      boundCount: 3,
+      activeBoundCount: 2,
+      orphans: [],
+      positions: [
+        { ...basePos, key: "BTCUSDT:LONG", symbol: "BTCUSDT", mine: [disabledBlocked, enabledAligned] },
+        { ...baseLead.positions![1], key: "ETHUSDT:SHORT", symbol: "ETHUSDT", mine: [enabledAligned, disabledPartial] },
+        { ...baseLead.positions![2], key: "SOLUSDT:LONG", symbol: "SOLUSDT", mine: [disabledBlocked, enabledPartial] },
+      ],
+    };
+    const wrapper = mount(LeadComparison, {
+      props: { lead, accounts: mockBoard.accounts, receivedAt: Date.now() },
+      global: { stubs: { RouterLink: { template: "<a><slot /></a>" } } },
+    });
+    wrappers.push(wrapper);
+
+    expect(wrapper.text()).toContain("Paper Alpha");
+    expect(wrapper.text()).toContain("Main Futures");
+    expect(wrapper.text()).not.toContain("Friend M");
+    expect(wrapper.text()).not.toContain("Friend N");
+    expect(wrapper.html()).not.toContain("opacity-65");
+
+    const cards = wrapper.findAll("article[data-position]");
+    expect(cards).toHaveLength(3);
+    // 禁用绑定为 blocked / partial，但启用绑定已对齐 -> 保持安静底色，不染红/染黄
+    expect(cards[0].classes()).toEqual(expect.arrayContaining(["border-border/50", "bg-background/40"]));
+    expect(cards[0].classes()).not.toContain("border-danger/40");
+    expect(cards[0].classes()).not.toContain("border-warning/40");
+    expect(cards[0].text()).not.toContain("被拦截");
+
+    expect(cards[1].classes()).toEqual(expect.arrayContaining(["border-border/50", "bg-background/40"]));
+    expect(cards[1].classes()).not.toContain("border-warning/40");
+
+    // 启用绑定为 partial、禁用绑定为 blocked -> 只按启用绑定染黄，不被禁用绑定染红
+    expect(cards[2].classes()).toEqual(expect.arrayContaining(["border-warning/40", "bg-warning/[0.05]"]));
+    expect(cards[2].classes()).not.toContain("border-danger/40");
+    expect(cards[2].text()).not.toContain("Friend M");
+  });
+
+  it("全部绑定均禁用时不显示被拦截卡且退回统一未知占位、保持安静底色", async () => {
+    const baseLead = mockBoard.leads![0];
+    const basePos = baseLead.positions![0];
+    const disabledBlocked = { ...basePos.mine![1], bindingId: 99, accountName: "Friend M", bindingEnabled: false, state: "blocked" as const, reason: "BINDING_DISABLED" };
+    const lead = {
+      ...baseLead,
+      boundCount: 1,
+      activeBoundCount: 0,
+      orphans: [],
+      positions: [{ ...basePos, key: "BTCUSDT:LONG", symbol: "BTCUSDT", mine: [disabledBlocked] }],
+    };
+    const wrapper = mount(LeadComparison, {
+      props: { lead, accounts: mockBoard.accounts, receivedAt: Date.now() },
+      global: { stubs: { RouterLink: { template: "<a><slot /></a>" } } },
+    });
+    wrappers.push(wrapper);
+
+    const card = wrapper.get('article[data-position="BTCUSDT:LONG"]');
+    expect(card.text()).not.toContain("Friend M");
+    expect(card.text()).not.toContain("被拦截");
+    expect(card.text()).toContain("尚无对应绑定或跟单数据");
+    expect(card.classes()).toEqual(expect.arrayContaining(["border-border/50", "bg-background/40"]));
+    expect(card.classes()).not.toContain("border-danger/40");
+    expect(card.classes()).not.toContain("border-warning/40");
+    expect(wrapper.html()).not.toContain("opacity-65");
+
+    // readOnly 模式仍保持原样：不渲染我的持仓区块
+    await wrapper.setProps({ readOnly: true });
+    expect(wrapper.text()).not.toContain("我的持仓");
+    expect(wrapper.text()).not.toContain("尚无对应绑定或跟单数据");
+    expect(wrapper.text()).not.toContain("Friend M");
+  });
 });
 
 describe("方向与未知数值", () => {

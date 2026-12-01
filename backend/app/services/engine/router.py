@@ -457,10 +457,131 @@ class CopyRouter:
         return exact(allocation.entry_cost_exact if allocation.entry_cost_exact is not None else allocation.entry_cost)
 
     @staticmethod
+    def _positive_exact(raw: Any) -> Optional[Decimal]:
+        if raw is None:
+            return None
+        try:
+            parsed = exact(raw)
+        except (ValueError, InvalidOperation, TypeError):
+            return None
+        return parsed if parsed > 0 else None
+
+    @staticmethod
     def _clear_locked_expectation(allocation) -> None:
         allocation.cycle_ratio_exact = None
         allocation.expected_qty_exact = None
         allocation.lead_qty_exact = None
+
+    @classmethod
+    def _init_locked_expectation_if_empty(cls, allocation, base_qty: Decimal, lead_qty: Decimal) -> None:
+        """认领只对齐账本数量时保留既有锁定比例；仅在原锁定比例为空时用实盘/带单初始化。"""
+        if cls._positive_exact(allocation.cycle_ratio_exact) is not None:
+            return
+        existing_exp = cls._positive_exact(allocation.expected_qty_exact)
+        existing_lead = cls._positive_exact(allocation.lead_qty_exact)
+        if existing_exp is not None and existing_lead is not None:
+            allocation.cycle_ratio_exact = format_exact(existing_exp / existing_lead)
+            return
+        if base_qty > 0 and lead_qty > 0:
+            allocation.expected_qty_exact = format_exact(base_qty)
+            allocation.lead_qty_exact = format_exact(lead_qty)
+            allocation.cycle_ratio_exact = format_exact(base_qty / lead_qty)
+
+    @classmethod
+    def _scale_locked_expectation_on_reduce(cls, allocation, remaining: Decimal, owned: Decimal) -> None:
+        """减仓成交保持锁定比例不变，并按剩余持仓比例缩放 expected 与 lead 基准。"""
+        if remaining <= 0 or owned <= 0:
+            return
+        scale = remaining / owned
+        locked_ratio = cls._positive_exact(allocation.cycle_ratio_exact)
+        locked_lead = cls._positive_exact(allocation.lead_qty_exact)
+        locked_exp = cls._positive_exact(allocation.expected_qty_exact)
+        if locked_lead is not None:
+            new_lead = locked_lead * scale
+            allocation.lead_qty_exact = format_exact(new_lead)
+            if locked_ratio is not None:
+                allocation.expected_qty_exact = format_exact(new_lead * locked_ratio)
+            elif locked_exp is not None:
+                new_exp = locked_exp * scale
+                allocation.expected_qty_exact = format_exact(new_exp)
+                allocation.cycle_ratio_exact = format_exact(new_exp / new_lead)
+        elif locked_exp is not None:
+            new_exp = locked_exp * scale
+            allocation.expected_qty_exact = format_exact(new_exp)
+            if locked_ratio is not None:
+                allocation.lead_qty_exact = format_exact(new_exp / locked_ratio)
+
+    @classmethod
+    def _update_locked_expectation_on_open_fill(
+        cls,
+        allocation,
+        intent: OrderIntent,
+        actual_base: Decimal,
+        *,
+        prior: Decimal,
+        was_zero: bool,
+        prior_lead: Optional[Decimal] = None,
+    ) -> None:
+        """开仓/加仓成交时用实际成交基币量更新累计比例，保证三字段一致。"""
+        if actual_base <= 0:
+            return
+        lead_delta = cls._positive_exact(intent.lead_delta_qty) or Decimal("0")
+        intent_ratio = cls._positive_exact(intent.cycle_ratio_exact)
+        if was_zero:
+            if prior != 0:
+                return
+            base_lead = cls._positive_exact(prior_lead) or Decimal("0")
+            if lead_delta > 0:
+                new_lead = base_lead + lead_delta
+                allocation.expected_qty_exact = format_exact(actual_base)
+                allocation.lead_qty_exact = format_exact(new_lead)
+                allocation.cycle_ratio_exact = format_exact(actual_base / new_lead)
+            elif intent_ratio is not None:
+                new_lead = base_lead + actual_base / intent_ratio
+                allocation.expected_qty_exact = format_exact(actual_base)
+                allocation.lead_qty_exact = format_exact(new_lead)
+                allocation.cycle_ratio_exact = format_exact(
+                    actual_base / new_lead if base_lead > 0 else intent_ratio
+                )
+            return
+        locked_exp = cls._positive_exact(allocation.expected_qty_exact)
+        if locked_exp is None:
+            return
+        locked_lead = cls._positive_exact(allocation.lead_qty_exact)
+        locked_ratio = cls._positive_exact(allocation.cycle_ratio_exact)
+        if locked_lead is None and locked_ratio is not None:
+            locked_lead = locked_exp / locked_ratio
+        new_exp = locked_exp + actual_base
+        allocation.expected_qty_exact = format_exact(new_exp)
+        if locked_lead is None:
+            return
+        if prior == 0:
+            new_lead = locked_lead + lead_delta
+        elif lead_delta > 0:
+            # 同一委托后续部分成交时，lead_delta 已在首笔成交时计入，不重复累加。
+            new_lead = locked_lead
+        elif intent_ratio is not None:
+            new_lead = locked_lead + actual_base / intent_ratio
+        else:
+            new_lead = locked_lead
+        allocation.lead_qty_exact = format_exact(new_lead)
+        if new_lead > 0:
+            allocation.cycle_ratio_exact = format_exact(new_exp / new_lead)
+
+    @classmethod
+    def _update_locked_expectation_on_open_unfilled(cls, allocation, intent: OrderIntent) -> None:
+        """开仓/加仓委托终态零成交时，把该委托的带单增量计入锁定比例分母。"""
+        lead_delta = cls._positive_exact(intent.lead_delta_qty)
+        if lead_delta is None:
+            return
+        locked_lead = cls._positive_exact(allocation.lead_qty_exact)
+        locked_exp = cls._positive_exact(allocation.expected_qty_exact)
+        new_lead = lead_delta if locked_lead is None else locked_lead + lead_delta
+        allocation.lead_qty_exact = format_exact(new_lead)
+        if locked_exp is not None:
+            allocation.cycle_ratio_exact = format_exact(locked_exp / new_lead)
+        else:
+            allocation.cycle_ratio_exact = None
 
     @classmethod
     def _locked_expectation(cls, allocation) -> tuple[Optional[Decimal], Optional[Decimal], Optional[Decimal]]:
@@ -691,10 +812,7 @@ class CopyRouter:
                 allocation.owned_qty_exact = format_exact(remaining)
                 allocation.owned_qty = float(remaining)
                 if remaining > 0 and owned > 0:
-                    if allocation.expected_qty_exact is not None:
-                        allocation.expected_qty_exact = format_exact(exact(allocation.expected_qty_exact) * remaining / owned)
-                    if allocation.lead_qty_exact is not None:
-                        allocation.lead_qty_exact = format_exact(exact(allocation.lead_qty_exact) * remaining / owned)
+                    self._scale_locked_expectation_on_reduce(allocation, remaining, owned)
                     self._set_debt(debt, self._pending_debt(debt) * remaining / owned)
                 if remaining == 0:
                     self._clear_locked_expectation(allocation)
@@ -704,30 +822,18 @@ class CopyRouter:
                     delivery.exit_filled_qty = format_exact(exact(delivery.exit_filled_qty) + delta)
                     delivery.exit_remaining_qty = format_exact(exact(delivery.exit_remaining_qty) - delta)
             else:
-                if owned == 0:
+                actual_base = delta * spec.ct_val
+                was_zero = owned == 0
+                prior_locked_lead = self._positive_exact(allocation.lead_qty_exact) if was_zero else None
+                if was_zero:
                     allocation.generation += 1
                     allocation.opened_at_ms = source_time_ms or intent.source_time_ms or int(time.time() * 1000)
                     self._clear_locked_expectation(allocation)
                     await self._clear_guard(db, intent.binding_id, intent.inst_id, intent.pos_side)
-                    if prior == 0 and intent.expected_delta_qty is not None:
-                        exp_delta = exact(intent.expected_delta_qty)
-                        lead_delta = exact(intent.lead_delta_qty or 0)
-                        if exp_delta > 0:
-                            allocation.expected_qty_exact = format_exact(exp_delta)
-                            allocation.lead_qty_exact = format_exact(lead_delta) if lead_delta > 0 else None
-                            allocation.cycle_ratio_exact = (
-                                format_exact(exp_delta / lead_delta) if lead_delta > 0 else intent.cycle_ratio_exact
-                            )
-                elif prior == 0 and allocation.expected_qty_exact is not None and intent.expected_delta_qty is not None:
-                    exp_delta = exact(intent.expected_delta_qty)
-                    lead_delta = exact(intent.lead_delta_qty or 0)
-                    new_exp = exact(allocation.expected_qty_exact) + exp_delta
-                    allocation.expected_qty_exact = format_exact(new_exp)
-                    if allocation.lead_qty_exact is not None and lead_delta >= 0:
-                        new_lead = exact(allocation.lead_qty_exact) + lead_delta
-                        allocation.lead_qty_exact = format_exact(new_lead)
-                        if new_lead > 0:
-                            allocation.cycle_ratio_exact = format_exact(new_exp / new_lead)
+                self._update_locked_expectation_on_open_fill(
+                    allocation, intent, actual_base, prior=prior, was_zero=was_zero,
+                    prior_lead=prior_locked_lead,
+                )
                 # Average fill prices are cumulative: subtract previous cost, not delta * average.
                 new_cost = incremental_cost
                 if new_cost <= 0:
@@ -751,6 +857,14 @@ class CopyRouter:
         intent.avg_px = format_exact(avg_px)
         intent.exchange_order_id = str(info.get("ordId") or intent.exchange_order_id or "") or None
         state = self._state(info.get("state"))
+        if (
+            delta == 0
+            and prior == 0
+            and not intent.reduce_only
+            and state in TERMINAL_STATES
+            and previous_state not in TERMINAL_STATES
+        ):
+            self._update_locked_expectation_on_open_unfilled(allocation, intent)
         if state in TERMINAL_STATES:
             intent.state = state.upper()
         elif intent.expires_at_ms is not None and state in ("new", "partially_filled"):
@@ -2198,9 +2312,7 @@ class CopyRouter:
             allocation.entry_cost = float(allocation.entry_cost_exact)
             allocation.owned_qty_exact = format_exact(adoptable)
             allocation.owned_qty = float(allocation.owned_qty_exact)
-            allocation.expected_qty_exact = format_exact(adoptable_base)
-            allocation.lead_qty_exact = format_exact(lead_qty)
-            allocation.cycle_ratio_exact = format_exact(adoptable_base / lead_qty)
+            self._init_locked_expectation_if_empty(allocation, adoptable_base, lead_qty)
             await self._upsert_guard(db, binding.id, inst_id, local_pos_side,
                                      float(entry_cost / adoptable))
             details = (f"Adopted existing position: my exposure {my_ratio:.2f}x, "
@@ -2394,13 +2506,7 @@ class CopyRouter:
             spec_obj = instruments.get(inst_id)
             ct_val = spec_obj.ct_val if spec_obj is not None else Decimal("1")
             physical_base = physical_qty * ct_val
-            allocation.expected_qty_exact = format_exact(physical_base)
-            if lead_qty > 0:
-                allocation.lead_qty_exact = format_exact(lead_qty)
-                allocation.cycle_ratio_exact = format_exact(physical_base / lead_qty)
-            else:
-                allocation.lead_qty_exact = None
-                allocation.cycle_ratio_exact = None
+            self._init_locked_expectation_if_empty(allocation, physical_base, lead_qty)
             allocation.generation += 1
             await self._upsert_guard(db, binding.id, inst_id, local_pos_side, float(entry_px))
             details = ("持续自动认领：实盘 "
@@ -3614,32 +3720,12 @@ class CopyRouter:
                 spec.validate_order(ord_type, capped_qty, order_px)
             except (ValueError, ArithmeticError) as exc:
                 raise OrderRejected(account.exchange, "LOCAL_VALIDATION", str(exc)) from exc
-            intent_exp_delta: Optional[Decimal] = None
-            intent_lead_delta: Optional[Decimal] = None
-            if step_ratio is not None:
-                raw_lead_after = batch.get("_lead_remaining_qty")
-                event_lead_after = (
-                    exact(raw_lead_after)
-                    if raw_lead_after is not None and exact(raw_lead_after) > 0
-                    else (exact(active_qty) if active_qty is not None and exact(active_qty) > 0 else None)
-                )
-                owned_before = self._owned_qty(allocation)
-                if owned_before == 0:
-                    has_resting = await self._has_resting(db, binding.id, inst_id, local_pos_side)
-                    intent_exp_delta = exact(lead_qty) * step_ratio
-                    if not has_resting and event_lead_after is not None and event_lead_after >= exact(lead_qty):
-                        intent_lead_delta = event_lead_after
-                    else:
-                        intent_lead_delta = exact(lead_qty)
-                else:
-                    exp_base, locked_lead, _ = self._locked_expectation(allocation)
-                    if exp_base is not None:
-                        if event_lead_after is not None and locked_lead is not None and locked_lead > 0:
-                            lead_delta_for_exp = min(exact(lead_qty), max(Decimal("0"), event_lead_after - locked_lead))
-                        else:
-                            lead_delta_for_exp = exact(lead_qty)
-                        intent_exp_delta = lead_delta_for_exp * step_ratio
-                        intent_lead_delta = lead_delta_for_exp
+            intent_lead_delta: Optional[Decimal] = exact(lead_qty) if lead_qty > 0 else None
+            intent_exp_delta: Optional[Decimal] = (
+                intent_lead_delta * step_ratio
+                if step_ratio is not None and intent_lead_delta is not None
+                else None
+            )
             res = await self._submit_confirmed(db, binding, account, adapter, spec,
                 source_event_id=event_id, target_usd=target_usd,
                 source_time_ms=int(batch.get("startTime") or 0),

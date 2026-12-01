@@ -420,3 +420,58 @@ async def test_manual_adopt_runs_inside_process_lead_events(trading, monkeypatch
     record = await t.db.scalar(select(ExecutionRecord))
     assert record.status == "ADOPTED_POSITION" and "持续自动认领" in record.details
     assert exchange.orders == []
+
+
+async def test_manual_adopt_preserves_existing_cycle_ratio_and_only_initializes_when_empty(trading):
+    # 持续认领对齐实盘数量时不得用 physical/lead_qty 重锁比例；原比例为空时才初始化。
+    t = trading
+    from app.services.engine.sizer import format_exact
+    t.db.add(PositionAllocation(
+        binding_id=t.binding.id, account_id=t.account.id, inst_id="BTCUSDT", pos_side="long",
+        owned_qty=1.0, owned_qty_exact="1", entry_cost=100, entry_cost_exact="100",
+        cycle_ratio_exact="0.8", expected_qty_exact="0.8", lead_qty_exact="1",
+        generation=1, opened_at_ms=100,
+    ))
+    await t.db.commit()
+    exchange = _exchange_with([_position(1.2)])
+    adopted = await _adopt_manual(t, exchange, _snapshot(qty="2"))
+    assert len(adopted) == 1
+    alloc = await _allocation(t)
+    assert alloc.owned_qty_exact == "1.2"
+    assert alloc.cycle_ratio_exact == "0.8"
+    assert alloc.expected_qty_exact == "0.8"
+    assert alloc.lead_qty_exact == "1"
+
+    # 原锁定比例为空时，认领已存在仓位允许用 physical/lead_qty 初始化。
+    alloc.cycle_ratio_exact = None
+    alloc.expected_qty_exact = None
+    alloc.lead_qty_exact = None
+    await t.db.commit()
+    exchange = _exchange_with([_position(1.5)])
+    adopted = await _adopt_manual(t, exchange, _snapshot(qty="3"))
+    assert len(adopted) == 1
+    await t.db.refresh(alloc)
+    assert alloc.owned_qty_exact == "1.5"
+    assert alloc.expected_qty_exact == format_exact(Decimal("1.5"))
+    assert alloc.lead_qty_exact == "3"
+    assert alloc.cycle_ratio_exact == "0.5"
+
+
+async def test_initial_adopt_preserves_existing_cycle_ratio_if_present(trading):
+    # 接入认领若遇到已有锁定比例则保留原值；新建仓位按 adoptable/lead 初始化。
+    t = trading
+    t.db.add(PositionAllocation(
+        binding_id=t.binding.id, account_id=t.account.id, inst_id="BTCUSDT", pos_side="long",
+        owned_qty=0, owned_qty_exact="0", entry_cost=0, entry_cost_exact="0",
+        cycle_ratio_exact="0.75", expected_qty_exact="0.75", lead_qty_exact="1",
+        generation=1, opened_at_ms=100,
+    ))
+    await t.db.commit()
+    exchange = _exchange_with([_position(1)])
+    adopted = await _adopt(t, exchange, _snapshot(qty="1"))
+    assert len(adopted) == 1
+    alloc = await _allocation(t)
+    assert alloc.owned_qty_exact == "1"
+    assert alloc.cycle_ratio_exact == "0.75"
+    assert alloc.expected_qty_exact == "0.75"
+    assert alloc.lead_qty_exact == "1"

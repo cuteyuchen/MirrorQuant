@@ -11,8 +11,8 @@ from app.services.opportunity_scan.market import COIN_POOL_SIZE, EQUITY_POOL_SIZ
 from app.services.opportunity_scan.outcomes import derive_experience_rules, evaluate_signal
 from app.services.opportunity_scan.rules import (
     CATEGORY_EXCLUDED, CATEGORY_HOLD, CATEGORY_LONG_READY, CATEGORY_PULLBACK_WATCH, CATEGORY_REBOUND_WATCH,
-    CATEGORY_SHORT_READY, CATEGORY_WAIT_LONG, CATEGORY_WAIT_SHORT, classify, correlation_group,
-    group_ready_signals,
+    CATEGORY_SHORT_READY, CATEGORY_WAIT_LONG, CATEGORY_WAIT_SHORT, _nearest_levels, classify, correlation_group,
+    compute_indicators, group_ready_signals,
 )
 
 
@@ -30,6 +30,16 @@ def _candles(count: int, start: float, step: float, *, volume: float = 100.0,
         if end_ms is not None:
             row["ct"] = ot + interval_ms - 1
         rows.append(row)
+    return rows
+
+
+def _swing_candles(count: int, start: float, step: float, *, swing_high: float | None = None,
+                   swing_low: float | None = None, end_ms: int | None = None, interval_ms: int = 3600_000):
+    rows = _candles(count, start, step, end_ms=end_ms, interval_ms=interval_ms)
+    if swing_high is not None:
+        rows[-5]["h"] = swing_high
+    if swing_low is not None:
+        rows[-5]["l"] = swing_low
     return rows
 
 
@@ -51,7 +61,7 @@ def _indicators(price: float, ema20: float, ema50: float, *, atr: float = 10.0, 
 
 
 def test_classify_long_ready_and_rr_floor():
-    candles = _candles(40, 100.0, 0.2)
+    candles = _swing_candles(40, 100.0, 0.2, swing_high=135.0)
     result = classify(symbol="BTCUSDT", asset_class="COIN",
                       indicators=_indicators(110.0, 108.0, 105.0, atr=5.0), candles_1h=candles,
                       equity=10_000.0)
@@ -64,7 +74,7 @@ def test_classify_long_ready_and_rr_floor():
 
 
 def test_strong_confirmation_raises_risk_to_two_percent_cap():
-    candles = _candles(40, 100.0, 0.2)
+    candles = _swing_candles(40, 100.0, 0.2, swing_high=135.0)
     result = classify(symbol="BTCUSDT", asset_class="COIN",
                       indicators=_indicators(110.0, 108.0, 105.0, atr=5.0), candles_1h=candles,
                       equity=10_000.0)
@@ -81,7 +91,7 @@ def test_strong_confirmation_raises_risk_to_two_percent_cap():
 
 
 def test_classify_short_ready_and_wait_path():
-    candles = _candles(40, 200.0, -0.2)
+    candles = _swing_candles(40, 200.0, -0.2, swing_low=175.0)
     short_indicators = _indicators(190.0, 192.0, 195.0, atr=5.0, rsi=35.0)
     short_indicators["candles_15m"] = [{"o": 190.1, "c": 190.0, "h": 190.2, "l": 189.8}] * 3
     result = classify(symbol="ETHUSDT", asset_class="COIN",
@@ -95,12 +105,12 @@ def test_classify_short_ready_and_wait_path():
 
 
 def test_low_rr_is_never_ready():
-    candles = _candles(40, 100.0, 0.01)
+    candles = _swing_candles(40, 100.0, 0.01, swing_high=111.0)
     indicators = _indicators(110.0, 108.0, 105.0, atr=20.0)
-    indicators["donchian20_1h"] = {"upper": 111.0, "lower": 80.0}
+    indicators["donchian20_1h"] = {"upper": 140.0, "lower": 80.0}
     result = classify(symbol="SOLUSDT", asset_class="COIN", indicators=indicators, candles_1h=candles)
     assert result["category"] != CATEGORY_LONG_READY
-    assert result["rr"] is None or result["rr"] < 1.5
+    assert result["rr"] is not None and result["rr"] < 1.5
 
 
 def test_suspect_and_held_are_downgraded():
@@ -150,7 +160,7 @@ def test_missing_structural_target_is_never_ready_and_never_uses_fixed_rr():
 
 
 def test_missing_15m_pullback_confirmation_blocks_ready():
-    candles = _candles(40, 100.0, 0.2)
+    candles = _swing_candles(40, 100.0, 0.2, swing_high=125.0)
     indicators = _indicators(110.0, 108.0, 105.0, atr=5.0)
     for key in ("ema20_15m", "ema50_15m", "last_close_15m", "last_low_15m", "last_high_15m", "candles_15m"):
         indicators.pop(key)
@@ -160,7 +170,7 @@ def test_missing_15m_pullback_confirmation_blocks_ready():
 
 
 def test_15m_pullback_break_blocks_ready_even_with_1h_confirmation():
-    candles = _candles(40, 100.0, 0.2)
+    candles = _swing_candles(40, 100.0, 0.2, swing_high=125.0)
     indicators = _indicators(110.0, 108.0, 105.0, atr=5.0)
     indicators["last_low_15m"] = 90.0
     result = classify(symbol="BTCUSDT", asset_class="COIN", indicators=indicators, candles_1h=candles)
@@ -169,7 +179,7 @@ def test_15m_pullback_break_blocks_ready_even_with_1h_confirmation():
 
 
 def test_15m_close_must_reclaim_trigger_not_just_approach_it():
-    candles = _candles(40, 100.0, 0.2)
+    candles = _swing_candles(40, 100.0, 0.2, swing_high=125.0)
     indicators = _indicators(110.0, 108.0, 105.0, atr=5.0)
     indicators.update({"ema20_15m": 109.0, "ema50_15m": 109.0, "last_low_15m": 109.0,
                        "last_close_15m": 109.7,
@@ -202,15 +212,16 @@ def test_15m_data_is_collected_and_feeds_pullback_confirmation():
 
 
 def test_target1_and_target2_are_never_identical():
-    candles = _candles(40, 100.0, 0.2)
+    candles = _swing_candles(40, 100.0, 0.2, swing_high=125.0)
     indicators = _indicators(110.0, 108.0, 105.0, atr=5.0)
     indicators["donchian20_1h"] = {"upper": 140.0, "lower": 90.0}
     result = classify(symbol="XAUUSDT", asset_class="EQUITY", indicators=indicators, candles_1h=candles)
+    assert result["target1"] == 125.0 and result["target2"] == 140.0
     assert result["target1"] != result["target2"]
 
 
 def test_xau_commodity_contract_obeys_heat_and_15m_gates():
-    candles = _candles(40, 100.0, 0.2)
+    candles = _swing_candles(40, 100.0, 0.2, swing_high=125.0)
     indicators = _indicators(110.0, 108.0, 105.0, atr=5.0, rsi=72.0)
     result = classify(symbol="XAUUSDT", asset_class="EQUITY", indicators=indicators, candles_1h=candles)
     assert result["category"] != CATEGORY_LONG_READY
@@ -218,13 +229,13 @@ def test_xau_commodity_contract_obeys_heat_and_15m_gates():
 
 
 def test_overheat_downgrades_long_and_short():
-    candles = _candles(40, 100.0, 0.2)
+    candles = _swing_candles(40, 100.0, 0.2, swing_high=125.0)
     hot = classify(symbol="QQQUSDT", asset_class="EQUITY",
                    indicators={**_indicators(110.0, 108.0, 105.0, atr=5.0, rsi=74.0),
                                "bollinger_position_4h": 0.97}, candles_1h=candles)
     assert hot["category"] == CATEGORY_PULLBACK_WATCH
     assert any("过热" in reason for reason in hot["reasons"])
-    short_candles = _candles(40, 200.0, -0.2)
+    short_candles = _swing_candles(40, 200.0, -0.2, swing_low=175.0)
     cold = classify(symbol="SOXSUSDT", asset_class="EQUITY",
                     indicators={**_indicators(190.0, 192.0, 195.0, atr=5.0, rsi=28.0),
                                 "bollinger_position_4h": 0.03}, candles_1h=short_candles)
@@ -232,7 +243,7 @@ def test_overheat_downgrades_long_and_short():
 
 
 def test_missing_momentum_indicators_are_observation_only():
-    candles = _candles(40, 100.0, 0.2)
+    candles = _swing_candles(40, 100.0, 0.2, swing_high=125.0)
     indicators = _indicators(110.0, 108.0, 105.0, atr=5.0)
     indicators["rsi14_4h"] = None
     result = classify(symbol="BTCUSDT", asset_class="COIN", indicators=indicators, candles_1h=candles)
@@ -530,7 +541,7 @@ def test_select_symbol_pool_caps_coins_at_5_and_equities_at_10():
 
 
 def test_classify_execution_score_bands_and_is_opportunity():
-    long_candles = _candles(40, 100.0, 0.2)
+    long_candles = _swing_candles(40, 100.0, 0.2, swing_high=125.0)
     ready_strong = classify(
         symbol="BTCUSDT", asset_class="COIN",
         indicators=_indicators(110.0, 108.0, 105.0, atr=5.0), candles_1h=long_candles, equity=10_000.0,
@@ -547,12 +558,12 @@ def test_classify_execution_score_bands_and_is_opportunity():
     wait_1h_pending = classify(
         symbol="ETHUSDT", asset_class="COIN",
         indicators={**_indicators(190.0, 192.0, 195.0, atr=5.0, rsi=42.0), "ema20_1h": 189.0, "ema50_1h": 191.0},
-        candles_1h=_candles(40, 200.0, -0.2),
+        candles_1h=_swing_candles(40, 200.0, -0.2, swing_low=175.0),
     )
     wait_15m_pending = classify(
         symbol="ETHUSDT", asset_class="COIN",
         indicators={**_indicators(190.0, 192.0, 195.0, atr=5.0, rsi=42.0), "last_high_15m": 210.0},
-        candles_1h=_candles(40, 200.0, -0.2),
+        candles_1h=_swing_candles(40, 200.0, -0.2, swing_low=175.0),
     )
     assert wait_1h_pending["category"] == CATEGORY_WAIT_SHORT
     assert wait_15m_pending["category"] == CATEGORY_WAIT_SHORT
@@ -562,7 +573,7 @@ def test_classify_execution_score_bands_and_is_opportunity():
     watch = classify(
         symbol="SOLUSDT", asset_class="COIN",
         indicators={**_indicators(110.0, 108.0, 105.0, atr=20.0), "donchian20_1h": {"upper": 111.0, "lower": 80.0}},
-        candles_1h=_candles(40, 100.0, 0.01),
+        candles_1h=_swing_candles(40, 100.0, 0.01, swing_high=111.0),
     )
     assert watch["category"] == CATEGORY_PULLBACK_WATCH
     assert watch["is_opportunity"] is False
@@ -810,7 +821,7 @@ async def test_ai_candidate_selection_and_prompt_fields(async_client, monkeypatc
     async def fake_collect(client, symbol, *, include_15m=True):
         return {
             "15m": _candles(60, 96.0, 0.1, end_ms=now_ms, interval_ms=900_000),
-            "1h": _candles(60, 96.0, 0.2, end_ms=now_ms, interval_ms=3600_000),
+            "1h": _swing_candles(60, 96.0, 0.2, swing_high=125.0, end_ms=now_ms, interval_ms=3600_000),
             "4h": _candles(60, 96.0, 0.2, end_ms=now_ms, interval_ms=14_400_000),
             "1d": _candles(60, 96.0, 0.2, end_ms=now_ms, interval_ms=86_400_000),
             "funding": 0.0001,
@@ -865,3 +876,97 @@ async def test_ai_candidate_selection_and_prompt_fields(async_client, monkeypatc
     assert by_symbol["WAIT1USDT"]["aiStatus"] == "rejected"
     assert by_symbol["WAIT2USDT"]["aiStatus"] == "not_reviewed"
     assert by_symbol["FLATUSDT"]["aiStatus"] == "disabled"
+
+
+def test_target1_uses_nearest_confirmed_1h_swing_high_and_leaves_channel_for_target2_long():
+    # 近端存在已确认摆动高点 114.0（左右已收线K线高点均低于它），且通道上沿/极端高点在更远的 126.0：
+    # target1 必须取近端摆动高点 114.0，通道上沿只能作 target2；最新未确认高点/插针不得当 target1。
+    candles = _candles(40, 100.0, 0.1)
+    candles[-15]["h"] = 126.0  # 20周期通道上沿 & 40根前高
+    candles[-6]["h"] = 114.0   # 近端已确认摆动高点（左右 -7 与 -5 均低于 114.0）
+    candles[-1]["c"] = 108.0
+    candles[-1]["h"] = 128.0   # 最新一根的插针没有右侧确认 K 线，只能作 target2 候选，不能作 target1
+    indicators = {
+        **_indicators(108.0, 106.0, 103.0, atr=3.0),
+        "donchian20_1h": {"upper": 126.0, "lower": 99.0},
+    }
+
+    levels = _nearest_levels("long", indicators, candles)
+    assert levels["target1"] == pytest.approx(114.0)
+    assert levels["target1_source"] == "1小时已确认摆动高点"
+    assert levels["target2"] == pytest.approx(128.0)
+    expected_stop_low = min(float(c["l"]) for c in candles[-21:-1])
+    assert levels["structure_stop"] == pytest.approx(expected_stop_low)
+
+    # 通道上沿 126.0 远于近端摆动高点 114.0 时，RR 按 114.0 计算而不是 126.0
+    result = classify(symbol="EVAAUSDT", asset_class="COIN", indicators=indicators, candles_1h=candles)
+    assert result["target1"] == pytest.approx(114.0)
+    assert result["target2"] == pytest.approx(128.0)
+    stop_price = min(expected_stop_low, 108.0 - 3.0 * 1.5)
+    assert result["rr"] == pytest.approx((114.0 - 108.0) / (108.0 - stop_price), rel=1e-4)
+    assert any("1小时已确认摆动高点" in reason for reason in result["reasons"])
+
+
+def test_target1_is_none_on_monotonic_new_high_without_confirmed_swing_long():
+    # 单边新高序列：即使 20 周期通道上沿高于现价，没有已确认摆动高点时 target1 必须为 None，不得用通道上沿顶替。
+    candles = _candles(40, 100.0, 0.2)
+    indicators = {
+        **_indicators(110.0, 108.0, 105.0, atr=5.0),
+        "donchian20_1h": {"upper": 140.0, "lower": 95.0},
+    }
+    levels = _nearest_levels("long", indicators, candles)
+    assert levels["target1"] is None
+    assert levels["target1_source"] is None
+    assert levels["target2"] is None
+
+    result = classify(symbol="EVAAUSDT", asset_class="COIN", indicators=indicators, candles_1h=candles)
+    assert result["target1"] is None
+    assert result["target2"] is None
+    assert result["rr"] is None
+    assert result["category"] == CATEGORY_PULLBACK_WATCH
+
+
+def test_target1_uses_nearest_confirmed_1h_swing_low_and_leaves_channel_for_target2_short():
+    # 对称空头：近端已确认摆动低点 184.0，通道下沿/40根极低 170.0 -> target1=184.0, target2=170.0。
+    candles = _candles(40, 200.0, -0.1)
+    candles[-15]["l"] = 170.0  # 20周期通道下沿 & 40根前低
+    candles[-6]["l"] = 184.0   # 近端已确认摆动低点
+    candles[-1]["c"] = 192.0
+    candles[-1]["l"] = 191.5
+    indicators = {
+        **_indicators(192.0, 194.0, 197.0, atr=3.0, rsi=35.0),
+        "donchian20_1h": {"upper": 205.0, "lower": 170.0},
+        "candles_15m": [{"o": 192.1, "c": 192.0, "h": 192.2, "l": 191.8}] * 3,
+    }
+
+    levels = _nearest_levels("short", indicators, candles)
+    assert levels["target1"] == pytest.approx(184.0)
+    assert levels["target1_source"] == "1小时已确认摆动低点"
+    assert levels["target2"] == pytest.approx(170.0)
+    expected_stop_high = max(float(c["h"]) for c in candles[-21:-1])
+    assert levels["structure_stop"] == pytest.approx(expected_stop_high)
+
+    result = classify(symbol="ETHUSDT", asset_class="COIN", indicators=indicators, candles_1h=candles)
+    assert result["target1"] == pytest.approx(184.0)
+    assert result["target2"] == pytest.approx(170.0)
+    assert any("1小时已确认摆动低点" in reason for reason in result["reasons"])
+
+
+def test_target1_is_none_on_monotonic_new_low_without_confirmed_swing_short():
+    # 单边新低序列：即使通道下沿低于现价，没有已确认摆动低点时 target1 必须为 None，不给进场结论。
+    candles = _candles(40, 200.0, -0.2)
+    indicators = {
+        **_indicators(190.0, 192.0, 195.0, atr=5.0, rsi=35.0),
+        "donchian20_1h": {"upper": 205.0, "lower": 160.0},
+        "candles_15m": [{"o": 190.1, "c": 190.0, "h": 190.2, "l": 189.8}] * 3,
+    }
+    levels = _nearest_levels("short", indicators, candles)
+    assert levels["target1"] is None
+    assert levels["target1_source"] is None
+    assert levels["target2"] is None
+
+    result = classify(symbol="ETHUSDT", asset_class="COIN", indicators=indicators, candles_1h=candles)
+    assert result["target1"] is None
+    assert result["target2"] is None
+    assert result["rr"] is None
+    assert result["category"] == CATEGORY_REBOUND_WATCH

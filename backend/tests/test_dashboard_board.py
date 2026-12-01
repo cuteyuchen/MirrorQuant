@@ -104,12 +104,13 @@ async def test_board_utc8_contract_and_currency_isolation(board_state):
     assert position["takeProfitPrice"] == pytest.approx(110) and position["stopLossPrice"] == 95
     mine = position["mine"][0]
     assert mine["state"] == "aligned" and mine["qty"] == mine["expectedQty"] == 1
+    assert mine["referenceQty"] == 1
     assert mine["pnl"] == mine["pnlPct"] == 10
     assert lead["todayEvents"][0]["action"] == "OPEN" and lead["todayOpenCount"] == 1
     assert lead["todayRealizedPnl"] is None
     assert set(mine) == {"bindingId", "bindingName", "accountId", "accountName", "environment",
                         "bindingEnabled", "breakerTripped", "state", "qty", "entryPrice", "pnl",
-                        "pnlPct", "expectedQty", "reason"}
+                        "pnlPct", "expectedQty", "referenceQty", "reason"}
 
 
 async def test_board_unknown_values_are_null_and_old_day_baseline_is_not_reused(board_state):
@@ -252,6 +253,7 @@ async def test_board_finite_inputs_with_overflowing_derived_values_return_null(b
     # 极端损坏输入的中间乘除结果也必须拒绝 Infinity，保持严格 JSON。
     t = board_state
     t.allocation.owned_qty_exact, t.allocation.entry_cost_exact = "1e-308", "1e308"
+    t.allocation.cycle_ratio_exact = "1e10"
     risk = json.loads(t.account.risk_equity_json)
     risk["assets"]["USDT"]["equity"] = 1e308
     t.account.risk_equity_json = json.dumps(risk)
@@ -262,7 +264,7 @@ async def test_board_finite_inputs_with_overflowing_derived_values_return_null(b
     board = await build_board(t.db, now=NOW)
     mine = board["leads"][0]["positions"][0]["mine"][0]
     assert mine["entryPrice"] is None and mine["pnl"] is None and mine["pnlPct"] is None
-    assert mine["expectedQty"] is None
+    assert mine["expectedQty"] is None and mine["referenceQty"] is None
     json.dumps(board, allow_nan=False)
 
 
@@ -761,3 +763,103 @@ async def test_board_today_events_exclude_disabled_binding_records(board_state):
     lead = (await build_board(t.db, now=NOW))["leads"][0]
     assert [item["bindingId"] for item in lead["todayEvents"][0]["mine"]] == [t.binding.id]
     assert lead["activeBoundCount"] == 1 and lead["boundCount"] == 2
+
+
+async def test_board_locked_ratio_prevents_partial_false_positive_when_lead_equity_crashes(board_state):
+    # 权益比例漂移场景：带单员权益大跌使当前权益比例远高于锁定比例，且 lead_qty > locked_lead；
+    # 应有量只按 lead_qty × cycle_ratio_exact 计算并判 aligned，referenceQty 仅作参考。
+    t = board_state
+    t.allocation.owned_qty_exact = "70"
+    t.allocation.owned_qty = 70
+    t.allocation.entry_cost_exact = "7000"
+    t.allocation.cycle_ratio_exact = "0.0014"
+    t.allocation.expected_qty_exact = "42"
+    t.allocation.lead_qty_exact = "30000"
+    t.account.positions_json = json.dumps([{
+        "instId": "BTCUSDT", "symbol": "BTCUSDT", "posSide": "long",
+        "pos": 70, "avgPx": 100, "markPrice": 110, "notionalUsd": 7700, "upl": 700,
+    }])
+    snapshot = json.loads(t.lead.snapshot_json)
+    snapshot["profile"]["marginBalance"] = 200  # 当前权益比例 1000/200 = 5 >> 0.0014
+    snapshot["openPositions"][0]["qty"] = 50000
+    snapshot["openPositions"][0]["qtyExact"] = "50000"
+    t.lead.snapshot_json = json.dumps(snapshot)
+    await t.db.commit()
+
+    mine = (await build_board(t.db, now=NOW))["leads"][0]["positions"][0]["mine"][0]
+    assert mine["expectedQty"] == pytest.approx(70.0)
+    assert mine["referenceQty"] == pytest.approx(250000.0)
+    assert mine["state"] == "aligned"
+    assert mine["reason"] is None
+
+
+async def test_board_locked_ratio_flags_partial_when_actual_truly_under_followed(board_state):
+    # 真实少跟场景：实际持仓低于锁定比例应有量超过 5% 时，仍准确报 partial。
+    t = board_state
+    t.allocation.owned_qty_exact = "60"
+    t.allocation.owned_qty = 60
+    t.allocation.entry_cost_exact = "6000"
+    t.allocation.cycle_ratio_exact = "0.0014"
+    t.allocation.expected_qty_exact = "42"
+    t.allocation.lead_qty_exact = "30000"
+    t.account.positions_json = json.dumps([{
+        "instId": "BTCUSDT", "symbol": "BTCUSDT", "posSide": "long",
+        "pos": 60, "avgPx": 100, "markPrice": 110, "notionalUsd": 6600, "upl": 600,
+    }])
+    snapshot = json.loads(t.lead.snapshot_json)
+    snapshot["openPositions"][0]["qty"] = 50000
+    snapshot["openPositions"][0]["qtyExact"] = "50000"
+    t.lead.snapshot_json = json.dumps(snapshot)
+    await t.db.commit()
+
+    mine = (await build_board(t.db, now=NOW))["leads"][0]["positions"][0]["mine"][0]
+    assert mine["expectedQty"] == pytest.approx(70.0)
+    assert mine["state"] == "partial"
+    assert "5%" in (mine["reason"] or "")
+
+
+async def test_board_cycle_ratio_single_source_and_fallback_to_expected_over_lead(board_state):
+    # 1) cycle_ratio_exact 与 expected/lead 不一致时以 cycle_ratio_exact 为唯一事实源；
+    t = board_state
+    t.allocation.owned_qty_exact = "10"
+    t.allocation.owned_qty = 10
+    t.allocation.cycle_ratio_exact = "0.5"
+    t.allocation.expected_qty_exact = "3"
+    t.allocation.lead_qty_exact = "10"
+    t.account.positions_json = json.dumps([{
+        "instId": "BTCUSDT", "symbol": "BTCUSDT", "posSide": "long",
+        "pos": 10, "avgPx": 100, "markPrice": 110, "notionalUsd": 1100, "upl": 100,
+    }])
+    snapshot = json.loads(t.lead.snapshot_json)
+    snapshot["profile"]["marginBalance"] = 0  # referenceQty 算不出 -> None，不影响 expectedQty
+    snapshot["openPositions"][0]["qty"] = 20
+    snapshot["openPositions"][0]["qtyExact"] = "20"
+    t.lead.snapshot_json = json.dumps(snapshot)
+    await t.db.commit()
+
+    mine = (await build_board(t.db, now=NOW))["leads"][0]["positions"][0]["mine"][0]
+    assert mine["expectedQty"] == pytest.approx(10.0)
+    assert mine["referenceQty"] is None
+    assert mine["state"] == "aligned"
+
+    # 2) cycle_ratio_exact 缺失但 expected_qty_exact 与 lead_qty_exact 都存在时用二者之比；
+    t.allocation.cycle_ratio_exact = None
+    t.allocation.expected_qty_exact = "5"
+    t.allocation.lead_qty_exact = "10"
+    await t.db.commit()
+
+    mine_fallback = (await build_board(t.db, now=NOW))["leads"][0]["positions"][0]["mine"][0]
+    assert mine_fallback["expectedQty"] == pytest.approx(10.0)
+    assert mine_fallback["state"] == "aligned"
+
+    # 3) raw_qty == 0（尚无仓位）仍按当前权益比例估算应有量。
+    t.allocation.owned_qty_exact = "0"
+    t.allocation.owned_qty = 0
+    snapshot["profile"]["marginBalance"] = 1000
+    t.lead.snapshot_json = json.dumps(snapshot)
+    await t.db.commit()
+
+    mine_zero = (await build_board(t.db, now=NOW))["leads"][0]["positions"][0]["mine"][0]
+    assert mine_zero["expectedQty"] == pytest.approx(20.0)
+    assert mine_zero["referenceQty"] == pytest.approx(20.0)
+    assert mine_zero["state"] == "missing"

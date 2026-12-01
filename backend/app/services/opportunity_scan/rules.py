@@ -310,7 +310,25 @@ def _momentum_ready(direction: str, indicators: Dict[str, Any]) -> bool:
     return False
 
 
-def _nearest_levels(direction: str, indicators: Dict[str, Any], candles: Sequence[Dict[str, float]]) -> Dict[str, Optional[float]]:
+def _confirmed_swings(candles: Sequence[Dict[str, float]], field: str) -> List[float]:
+    """Return fractal swing highs ('h') or lows ('l') confirmed by closed bars on both sides."""
+    swings: List[float] = []
+    if len(candles) < 3:
+        return swings
+    for idx in range(1, len(candles) - 1):
+        prev_val = _positive(candles[idx - 1].get(field))
+        cur_val = _positive(candles[idx].get(field))
+        next_val = _positive(candles[idx + 1].get(field))
+        if prev_val is None or cur_val is None or next_val is None:
+            continue
+        if field == "h" and cur_val > prev_val and cur_val > next_val:
+            swings.append(cur_val)
+        elif field == "l" and cur_val < prev_val and cur_val < next_val:
+            swings.append(cur_val)
+    return swings
+
+
+def _nearest_levels(direction: str, indicators: Dict[str, Any], candles: Sequence[Dict[str, float]]) -> Dict[str, Any]:
     price = _positive(indicators.get("last_close_1h")) or _positive(indicators.get("last_close_4h"))
     don = indicators.get("donchian20_1h") or {}
     upper = _positive(don.get("upper"))
@@ -319,29 +337,28 @@ def _nearest_levels(direction: str, indicators: Dict[str, Any], candles: Sequenc
     highs = [float(c["h"]) for c in prior[-40:]]
     lows = [float(c["l"]) for c in prior[-40:]]
     if direction == "long":
-        # Target one must be a structural high beyond the trigger. Never
-        # manufacture a target from risk distance; absent structure means no RR.
-        candidates = []
-        if upper and price and upper > price * 1.001:
-            candidates.append((upper, "1小时20周期通道上沿"))
-        if highs and price and max(highs) > price * 1.001:
-            candidates.append((max(highs), "1小时40根K线前高"))
-        candidates.sort(key=lambda item: item[0])
-        target1 = candidates[0][0] if candidates else None
-        second = [level for level in (max(highs) if highs else None, upper) if level and target1 and level > target1 * 1.0001]
-        return {"target1": target1, "target1_source": candidates[0][1] if candidates else None,
+        # Target one must be the nearest confirmed 1h swing high beyond the trigger.
+        # Channel upper and 40-bar / wick extremes may only act as target2; absent
+        # confirmed swing structure leaves target1=None and RR=None.
+        swings = [level for level in _confirmed_swings(candles, "h") if price and level > price * 1.001]
+        target1 = min(swings) if swings else None
+        last_high = _positive(candles[-1].get("h")) if candles else None
+        second = [
+            level for level in (max(highs) if highs else None, upper, last_high)
+            if level and target1 and level > target1 * 1.0001
+        ]
+        return {"target1": target1, "target1_source": "1小时已确认摆动高点" if target1 is not None else None,
                 "target2": max(second) if second else None,
                 "structure_stop": min(lows[-20:]) if len(lows) >= 20 else (min(lows) if lows else None)}
     if direction == "short":
-        candidates = []
-        if lower and price and lower < price * 0.999:
-            candidates.append((lower, "1小时20周期通道下沿"))
-        if lows and price and min(lows) < price * 0.999:
-            candidates.append((min(lows), "1小时40根K线前低"))
-        candidates.sort(key=lambda item: item[0], reverse=True)
-        target1 = candidates[0][0] if candidates else None
-        second = [level for level in (min(lows) if lows else None, lower) if level and target1 and level < target1 * 0.9999]
-        return {"target1": target1, "target1_source": candidates[0][1] if candidates else None,
+        swings = [level for level in _confirmed_swings(candles, "l") if price and level < price * 0.999]
+        target1 = max(swings) if swings else None
+        last_low = _positive(candles[-1].get("l")) if candles else None
+        second = [
+            level for level in (min(lows) if lows else None, lower, last_low)
+            if level and target1 and level < target1 * 0.9999
+        ]
+        return {"target1": target1, "target1_source": "1小时已确认摆动低点" if target1 is not None else None,
                 "target2": min(second) if second else None,
                 "structure_stop": max(highs[-20:]) if len(highs) >= 20 else (max(highs) if highs else None)}
     return {"target1": None, "target1_source": None, "target2": None, "structure_stop": None}

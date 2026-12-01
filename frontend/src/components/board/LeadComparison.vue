@@ -54,15 +54,21 @@ const idleSummary = computed(() => {
   if (!boardPositionsConfirmed(props.lead)) return t("board.unknownSummary");
   return t("board.idleSummary", { open: props.lead.todayOpenCount ?? 0, close: props.lead.todayCloseCount ?? 0 });
 });
-function mineRows(position: BoardPosition) {
-  if (props.readOnly || !position.mine?.length) return [null];
-  return [...position.mine].sort((a, b) => Number(b.bindingEnabled !== false) - Number(a.bindingEnabled !== false));
+function enabledMines(position: BoardPosition) {
+  return (position.mine ?? []).filter(mine => mine.bindingEnabled !== false);
 }
-// 没有任何绑定跟这位带单员时只是“未绑定”，不算异常；有绑定但没跟齐才需要关注。
-function attention(position: BoardPosition) { return !props.readOnly && !!position.mine?.some(mine => mine.state !== "aligned"); }
-// 持仓卡的底色跟随“我跟得怎么样”：被拦截最醒目，其次是没跟齐，跟上了保持安静。
+function mineRows(position: BoardPosition) {
+  if (props.readOnly) return [null];
+  const enabled = enabledMines(position);
+  return enabled.length ? enabled : [null];
+}
+// 没有任何启用绑定跟这位带单员时只是“未绑定”，不算异常；有启用绑定但没跟齐才需要关注。
+function attention(position: BoardPosition) {
+  return !props.readOnly && enabledMines(position).some(mine => mine.state !== "aligned");
+}
+// 持仓卡的底色跟随“我跟得怎么样”：被拦截最醒目，其次是没跟齐，跟上了保持安静（忽略禁用绑定）。
 function cardTone(position: BoardPosition) {
-  if (!props.readOnly && position.mine?.some(mine => statusTone(mine.state) === "danger")) return "border-danger/40 bg-danger/[0.05]";
+  if (!props.readOnly && enabledMines(position).some(mine => statusTone(mine.state) === "danger")) return "border-danger/40 bg-danger/[0.05]";
   if (attention(position)) return "border-warning/40 bg-warning/[0.05]";
   return "border-border/50 bg-background/40";
 }
@@ -176,7 +182,7 @@ const showToday = computed(() => !props.readOnly
                   :class="positions.length > 1 ? '2xl:border-l-0 2xl:border-t 2xl:pl-0 2xl:pt-2.5' : ''">
                   <p class="eyebrow mb-2">{{ t("board.mine") }}</p>
                   <div class="space-y-2">
-                    <MineCard v-for="mine in mineRows(position)" :key="mine?.bindingId || mine?.accountName || 'unbound'" :mine="mine" :class="mine?.bindingEnabled === false ? 'opacity-65' : ''" />
+                    <MineCard v-for="mine in mineRows(position)" :key="mine?.bindingId || mine?.accountName || 'unbound'" :mine="mine" />
                   </div>
                 </div>
               </div>

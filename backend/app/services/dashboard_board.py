@@ -176,6 +176,13 @@ def _mine(binding, account, source, allocation, physical, blocked_reason, uncert
     asset = _risk(account)["assets"].get(currency) or {}
     equity = number(asset.get("equity"))
     lead_qty = number(source.get("qtyExact", source.get("qty")))  # 持久化精确数量优先，非法精确值不回退。
+    risk_scale = number(getattr(binding, "risk_scale", None))
+    reference_qty = (
+        number(lead_qty * equity / lead_equity * risk_scale)
+        if lead_qty is not None and lead_qty >= 0 and equity is not None and equity >= 0
+        and lead_equity and lead_equity > 0 and risk_scale is not None
+        else None
+    )
     locked_ok = allocation is not None and not scope_invalid
     locked_exp = number(allocation.expected_qty_exact) if locked_ok and allocation.expected_qty_exact is not None else None
     if locked_exp is not None and locked_exp <= 0:
@@ -186,32 +193,24 @@ def _mine(binding, account, source, allocation, physical, blocked_reason, uncert
     locked_ratio = number(allocation.cycle_ratio_exact) if locked_ok and allocation.cycle_ratio_exact is not None else None
     if locked_ratio is not None and locked_ratio <= 0:
         locked_ratio = None
+    # 单一事实源：优先取 cycle_ratio_exact；仅当其缺失且 expected 与 lead 均存在时用二者之比。
+    effective_ratio = locked_ratio
+    if effective_ratio is None and locked_exp is not None and locked_lead is not None:
+        effective_ratio = number(locked_exp / locked_lead)
+        if effective_ratio is not None and effective_ratio <= 0:
+            effective_ratio = None
     legacy_unlocked = False
     if lead_qty is None or lead_qty < 0:
         expected = None
     elif lead_qty == 0:
         expected = 0.0
     elif raw_qty == 0:
-        expected = (number(lead_qty * equity / lead_equity * binding.risk_scale)
-                    if equity is not None and equity >= 0 and lead_equity and lead_equity > 0 else None)
-    elif locked_exp is None and locked_ratio is None:
+        expected = reference_qty
+    elif effective_ratio is None:
         expected = None
         legacy_unlocked = True
-    elif locked_exp is not None and locked_lead is not None:
-        if abs(lead_qty - locked_lead) <= 1e-9:
-            expected = locked_exp
-        elif lead_qty < locked_lead:
-            expected = number(locked_exp * (lead_qty / locked_lead))
-        else:
-            delta_lead = lead_qty - locked_lead
-            inc_rate = (equity / lead_equity * binding.risk_scale
-                        if equity is not None and equity >= 0 and lead_equity and lead_equity > 0
-                        else locked_ratio)
-            expected = number(locked_exp + delta_lead * inc_rate) if inc_rate is not None else None
-    elif locked_exp is not None:
-        expected = locked_exp
     else:
-        expected = number(lead_qty * locked_ratio)
+        expected = number(lead_qty * effective_ratio)
     state, reason = "unknown", uncertain_reason
     if blocked_reason:
         state, reason = "blocked", blocked_reason
@@ -236,7 +235,7 @@ def _mine(binding, account, source, allocation, physical, blocked_reason, uncert
         "bindingEnabled": binding.is_enabled, "breakerTripped": binding.circuit_breaker_tripped,
         "state": state, "qty": qty, "entryPrice": entry, "pnl": pnl,
         "pnlPct": number(pnl / position_cost * 100) if pnl is not None and position_cost and position_cost > 0 else None,
-        "expectedQty": expected, "reason": reason,
+        "expectedQty": expected, "referenceQty": reference_qty, "reason": reason,
     }
 
 

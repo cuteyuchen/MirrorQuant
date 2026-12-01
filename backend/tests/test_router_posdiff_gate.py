@@ -22,7 +22,7 @@ from app.core.database import get_session_factory
 from app.core.security import CredentialVault
 from app.models.domain import (
     BindingSourceProgress, CopyBinding, ExecutionRecord, LeadSource,
-    PositionAllocation, TradingAccount,
+    OrderIntent, PositionAllocation, PositionGuardState, TradingAccount,
 )
 from app.services.adapters.base import BalanceInfo, ExchangePosition, InstrumentSpec, OrderBook, OrderResult
 from app.services.dashboard_board import build_board
@@ -101,10 +101,11 @@ async def seed_allocations(t, own_qty=1, other_qty=9, physical_qty=None):
 
 
 async def run_batch(t, exchange, side="SELL", qty=1, remaining=0, event="test-event",
-                    position_side="LONG", avg_price="100", positions=None, my_equity=1000):
+                    position_side="LONG", avg_price="100", positions=None, my_equity=1000,
+                    time_ms=NOW_MS - 150_000):
     batch = {"symbol": "BTCUSDT", "side": side, "positionSide": position_side, "qty": str(qty),
              "avgPrice": avg_price, "notional": str(Decimal(str(qty)) * 100), "_event_id": event,
-             "startTime": NOW_MS - 150_000, "endTime": NOW_MS - 150_000}
+             "startTime": time_ms, "endTime": time_ms}
     is_open = (side, position_side) in (("BUY", "LONG"), ("SELL", "SHORT"))
     if not is_open and not t.lead.snapshot_json:
         snapshot = {"profile": {"marginBalance": 1000}, "openPositions": (
@@ -545,3 +546,258 @@ async def test_locked_cycle_ratio_equity_drop_1000_to_800_board_aligned_add_incr
     assert alloc.cycle_ratio_exact is None
     await t.db.refresh(progress)
     assert progress.cumulative_qty == "0"
+
+
+async def test_add_fill_updates_cycle_ratio_using_actual_filled_delta_not_planned_qty(trading):
+    # 加仓成交用实际成交量 delta 更新累计，不按计划 expected_delta_qty 更新，
+    # 且不以 event_lead_after - locked_lead 估算带单增量；多段部分成交不重复累加 lead_delta。
+    t = trading
+    t.binding.enable_circuit_breaker = False
+    await t.db.commit()
+    exchange = OfflineExchange()
+    await run_batch(t, exchange, side="BUY", qty=1, remaining=1, event="open-1", positions=[], my_equity=1000)
+    alloc = await t.db.scalar(select(PositionAllocation).where(
+        PositionAllocation.binding_id == t.binding.id,
+        PositionAllocation.inst_id == "BTCUSDT",
+        PositionAllocation.pos_side == "long"))
+    assert alloc.expected_qty_exact == "1"
+    assert alloc.lead_qty_exact == "1"
+    assert alloc.cycle_ratio_exact == "1"
+
+    # 权益降为 800，带单加仓 1（计划下单 0.8），交易所部分成交 0.5：
+    # 实际累计跟单量 = 1 + 0.5 = 1.5，累计带单量 = 1 + 1 = 2，锁定比例 = 0.75。
+    t.pos.pos = t.pos.avail_pos = 1
+    t.pos.notional_usd = 100
+    partial_ex = OfflineExchange(fill="0.5", state="filled")
+    await run_batch(t, partial_ex, side="BUY", qty=1, remaining=2, event="add-partial",
+                    positions=[t.pos], my_equity=800)
+    await t.db.refresh(alloc)
+    assert alloc.owned_qty_exact == "1.5"
+    assert alloc.expected_qty_exact == "1.5"
+    assert alloc.lead_qty_exact == "2"
+    assert Decimal(alloc.cycle_ratio_exact) == Decimal("0.75")
+
+    # 限价单分两段部分成交（0.3 -> 0.7）：首段计入 lead_delta=1，二段只追加实际 delta=0.4。
+    t.binding.slippage_action = "limit"
+    await t.db.commit()
+    t.pos.pos = t.pos.avail_pos = 1.5
+    t.pos.notional_usd = 150
+    resting_ex = OfflineExchange(fill="0", state="new")
+    resting_ex.get_orderbook = AsyncMock(return_value=OrderBook([[102.9, 100]], [[103.0, 100]]))
+    await run_batch(t, resting_ex, side="BUY", qty=1, remaining=3, event="add-limit-2step",
+                    positions=[t.pos], my_equity=800)
+    resting_ex.fill, resting_ex.state = "0.3", "partially_filled"
+    assert await t.router.reconcile_pending_orders(t.db, t.account, resting_ex, {"BTCUSDT": t.spec}) is True
+    await t.db.refresh(alloc)
+    assert alloc.expected_qty_exact == "1.8"
+    assert alloc.lead_qty_exact == "3"
+    assert Decimal(alloc.cycle_ratio_exact) == Decimal("0.6")
+
+    resting_ex.fill, resting_ex.state = "0.7", "filled"
+    assert await t.router.reconcile_pending_orders(t.db, t.account, resting_ex, {"BTCUSDT": t.spec}) is True
+    await t.db.refresh(alloc)
+    assert alloc.owned_qty_exact == "2.2"
+    assert alloc.expected_qty_exact == "2.2"
+    assert alloc.lead_qty_exact == "3"
+    assert Decimal(alloc.cycle_ratio_exact) == Decimal("2.2") / Decimal("3")
+
+    # 减仓成交保持锁定比例不变，并维持 expected / lead == cycle_ratio。
+    t.pos.pos = t.pos.avail_pos = 2.2
+    t.pos.notional_usd = 220
+    close_ex = OfflineExchange()
+    t.lead.snapshot_json = json.dumps({
+        "profile": {"marginBalance": 1000},
+        "openPositions": [{"symbol": "BTCUSDT", "positionSide": "LONG", "qty": 1.5, "qtyExact": "1.5"}],
+        "openPositionsMeta": {"source": "api", "authoritative": True, "complete": True,
+                              "positionShow": True, "asOf": NOW_MS},
+    })
+    await t.db.commit()
+    await run_batch(t, close_ex, side="SELL", qty=1.5, remaining=1.5, event="reduce-half")
+    await t.db.refresh(alloc)
+    assert Decimal(alloc.cycle_ratio_exact) == Decimal("2.2") / Decimal("3")
+    assert Decimal(alloc.expected_qty_exact) / Decimal(alloc.lead_qty_exact) == Decimal(alloc.cycle_ratio_exact)
+
+
+async def test_unfilled_canceled_add_enters_cycle_ratio_denominator_and_ignores_duplicate_confirmation(trading):
+    # 回归（PEPE 实盘场景）：
+    # 1) 第一笔加仓终态零成交被取消（owned==0），lead_delta_qty 计入分母，expected/ratio 保持为空；
+    # 2) 零成交终态重复进入 _apply_intent_info 不重复累加分母；
+    # 3) 第二笔成交（was_zero 首笔成交）保留第一笔未成交分母：ratio = 实际成交量 / 两笔 lead_delta 之和；
+    # 4) 后续持仓中再来一笔零成交取消（含部分成交后撤单场景）分母不重复计入；
+    # 5) 后续减仓后 cycle_ratio_exact 不变且 expected / lead == cycle_ratio_exact。
+    t = trading
+    t.binding.enable_circuit_breaker = False
+    await t.db.commit()
+
+    # 1. 第一笔开仓/加仓被取消、零成交（lead_delta=2）
+    canceled_first = OfflineExchange(fill="0", state="canceled")
+    await run_batch(t, canceled_first, side="BUY", qty=2, remaining=2, event="open-unfilled-1",
+                    positions=[], my_equity=1000)
+    alloc = await t.db.scalar(select(PositionAllocation).where(
+        PositionAllocation.binding_id == t.binding.id,
+        PositionAllocation.inst_id == "BTCUSDT",
+        PositionAllocation.pos_side == "long"))
+    assert alloc is not None
+    assert alloc.owned_qty_exact == "0"
+    assert alloc.lead_qty_exact == "2"
+    assert alloc.expected_qty_exact is None
+    assert alloc.cycle_ratio_exact is None
+
+    # 零成交终态重复确认：不应重复累加 lead_qty_exact
+    first_intent = await t.db.get(OrderIntent, canceled_first.orders[0]["cl_ord_id"])
+    assert first_intent.state == "CANCELED"
+    await t.router._apply_intent_info(
+        t.db, first_intent,
+        {"ordId": "exchange-id", "accFillSz": "0", "avgPx": "100", "state": "canceled"},
+        t.spec,
+    )
+    await t.db.refresh(alloc)
+    assert alloc.lead_qty_exact == "2"
+    assert alloc.expected_qty_exact is None
+    assert alloc.cycle_ratio_exact is None
+
+    # 2. 第二笔加仓（lead_delta=3，权益 800 计划 2.4，实际成交 1.5）：
+    # was_zero 首笔成交不能清掉第一笔的 lead_delta=2，分母应为 2 + 3 = 5，锁定比例 = 1.5 / 5 = 0.3。
+    filled_second = OfflineExchange(fill="1.5", state="filled")
+    await run_batch(t, filled_second, side="BUY", qty=3, remaining=5, event="add-filled-2",
+                    positions=[], my_equity=800)
+    await t.db.refresh(alloc)
+    assert alloc.owned_qty_exact == "1.5"
+    assert alloc.expected_qty_exact == "1.5"
+    assert alloc.lead_qty_exact == "5"
+    assert Decimal(alloc.cycle_ratio_exact) == Decimal("0.3")
+    assert alloc.generation == 1
+    guard = await t.db.scalar(select(PositionGuardState).where(
+        PositionGuardState.binding_id == t.binding.id,
+        PositionGuardState.inst_id == "BTCUSDT",
+        PositionGuardState.pos_side == "long"))
+    assert guard is not None
+
+    # 3. 持仓状态下再有一笔零成交取消（lead_delta=1）：分母 5 -> 6，expected 不变（1.5），比例 1.5 / 6 = 0.25。
+    t.pos.pos = t.pos.avail_pos = 1.5
+    t.pos.notional_usd = 150
+    canceled_third = OfflineExchange(fill="0", state="canceled")
+    await run_batch(t, canceled_third, side="BUY", qty=1, remaining=6, event="add-unfilled-3",
+                    positions=[t.pos], my_equity=800)
+    await t.db.refresh(alloc)
+    assert alloc.owned_qty_exact == "1.5"
+    assert alloc.expected_qty_exact == "1.5"
+    assert alloc.lead_qty_exact == "6"
+    assert Decimal(alloc.cycle_ratio_exact) == Decimal("0.25")
+
+    # 再次重入该终态零成交确认，分母仍保持 6
+    third_intent = await t.db.get(OrderIntent, canceled_third.orders[0]["cl_ord_id"])
+    await t.router._apply_intent_info(
+        t.db, third_intent,
+        {"ordId": "exchange-id", "accFillSz": "0", "avgPx": "100", "state": "canceled"},
+        t.spec,
+    )
+    await t.db.refresh(alloc)
+    assert alloc.lead_qty_exact == "6"
+    assert Decimal(alloc.cycle_ratio_exact) == Decimal("0.25")
+
+    # 4. 限价单先部分成交（0.5）后超时撤单（终态时 delta==0、prior==0.5）：
+    # lead_delta=1.5 只在首段成交时计入一次，撤单终态不得重复累加分母。
+    t.binding.slippage_action = "limit"
+    await t.db.commit()
+    resting_ex = OfflineExchange(fill="0", state="new")
+    resting_ex.get_orderbook = AsyncMock(return_value=OrderBook([[102.9, 100]], [[103.0, 100]]))
+    await run_batch(t, resting_ex, side="BUY", qty=1.5, remaining=7.5, event="add-partial-then-cancel-4",
+                    positions=[t.pos], my_equity=800)
+    resting_ex.fill, resting_ex.state = "0.5", "partially_filled"
+    assert await t.router.reconcile_pending_orders(t.db, t.account, resting_ex, {"BTCUSDT": t.spec}) is True
+    await t.db.refresh(alloc)
+    assert alloc.expected_qty_exact == "2"
+    assert alloc.lead_qty_exact == "7.5"
+    assert Decimal(alloc.cycle_ratio_exact) == Decimal("2") / Decimal("7.5")
+
+    resting_ex.fill, resting_ex.state = "0.5", "canceled"
+    limit_intent = await t.db.get(OrderIntent, resting_ex.orders[0]["cl_ord_id"])
+    await t.router._apply_intent_info(
+        t.db, limit_intent,
+        {"ordId": "exchange-id", "accFillSz": "0.5", "avgPx": "100", "state": "canceled"},
+        t.spec,
+    )
+    await t.db.refresh(alloc)
+    assert alloc.lead_qty_exact == "7.5"
+    assert Decimal(alloc.cycle_ratio_exact) == Decimal("2") / Decimal("7.5")
+
+    # 5. 后续减仓（7.5 -> 3.75，减仓 50%）：锁定比例保持不变，且 expected / lead == cycle_ratio_exact。
+    t.pos.pos = t.pos.avail_pos = 2
+    t.pos.notional_usd = 200
+    close_ex = OfflineExchange()
+    t.lead.snapshot_json = json.dumps({
+        "profile": {"marginBalance": 1000},
+        "openPositions": [{"symbol": "BTCUSDT", "positionSide": "LONG", "qty": 3.75, "qtyExact": "3.75"}],
+        "openPositionsMeta": {"source": "api", "authoritative": True, "complete": True,
+                              "positionShow": True, "asOf": NOW_MS},
+    })
+    await t.db.commit()
+    await run_batch(t, close_ex, side="SELL", qty=3.75, remaining=3.75, event="reduce-half-after-unfilled",
+                    time_ms=NOW_MS - 50_000)
+    await t.db.refresh(alloc)
+    assert len(close_ex.orders) == 1
+    assert alloc.owned_qty_exact == "1"
+    assert Decimal(alloc.expected_qty_exact) == Decimal("1")
+    assert Decimal(alloc.lead_qty_exact) == Decimal("3.75")
+    assert Decimal(alloc.cycle_ratio_exact) == Decimal("2") / Decimal("7.5")
+    assert Decimal(alloc.expected_qty_exact) / Decimal(alloc.lead_qty_exact) == Decimal(alloc.cycle_ratio_exact)
+
+    # 6. reduce_only=True 零成交取消不计入分母；全平清锁后下个周期重新计数。
+    reduce_zero_intent = OrderIntent(
+        id="mq-reduce-zero", binding_id=t.binding.id, account_id=t.account.id,
+        inst_id="BTCUSDT", pos_side="long", source_event_id="reduce-zero-evt",
+        state="SUBMITTING", requested_qty="0.5", filled_qty="0", avg_px="0",
+        reduce_only=True, target_usd="50", source_time_ms=NOW_MS - 40_000,
+        lead_delta_qty="1.5",
+    )
+    t.db.add(reduce_zero_intent)
+    await t.db.commit()
+    await t.router._apply_intent_info(
+        t.db, reduce_zero_intent,
+        {"ordId": "exchange-id", "accFillSz": "0", "avgPx": "100", "state": "canceled"},
+        t.spec,
+    )
+    await t.db.refresh(alloc)
+    assert Decimal(alloc.lead_qty_exact) == Decimal("3.75")
+    assert Decimal(alloc.cycle_ratio_exact) == Decimal("2") / Decimal("7.5")
+
+    t.pos.pos = t.pos.avail_pos = 1
+    t.pos.notional_usd = 100
+    full_close_ex = OfflineExchange()
+    t.lead.snapshot_json = json.dumps({
+        "profile": {"marginBalance": 1000},
+        "openPositions": [],
+        "openPositionsMeta": {"source": "api", "authoritative": True, "complete": True,
+                              "positionShow": True, "asOf": NOW_MS},
+    })
+    await t.db.commit()
+    await run_batch(t, full_close_ex, side="SELL", qty=3.75, remaining=0, event="full-close-after-unfilled",
+                    time_ms=NOW_MS - 30_000)
+    await t.db.refresh(alloc)
+    assert alloc.owned_qty_exact == "0"
+    assert alloc.expected_qty_exact is None
+    assert alloc.lead_qty_exact is None
+    assert alloc.cycle_ratio_exact is None
+
+    # expected_qty_exact 为非正占位 "0" 时（与 _positive_exact 空语义一致），零成交开仓只记分母、ratio 仍为空。
+    alloc.expected_qty_exact = "0"
+    await t.db.commit()
+    zero_placeholder_intent = OrderIntent(
+        id="mq-open-zero-placeholder", binding_id=t.binding.id, account_id=t.account.id,
+        inst_id="BTCUSDT", pos_side="long", source_event_id="open-zero-placeholder",
+        state="SUBMITTING", requested_qty="1", filled_qty="0", avg_px="0",
+        reduce_only=False, target_usd="100", source_time_ms=NOW_MS - 20_000,
+        lead_delta_qty="2.5",
+    )
+    t.db.add(zero_placeholder_intent)
+    await t.db.commit()
+    await t.router._apply_intent_info(
+        t.db, zero_placeholder_intent,
+        {"ordId": "exchange-id", "accFillSz": "0", "avgPx": "100", "state": "canceled"},
+        t.spec,
+    )
+    await t.db.refresh(alloc)
+    assert alloc.lead_qty_exact == "2.5"
+    assert alloc.expected_qty_exact == "0"
+    assert alloc.cycle_ratio_exact is None
