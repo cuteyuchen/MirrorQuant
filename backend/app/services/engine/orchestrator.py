@@ -29,7 +29,7 @@ from app.services.account_detail.serializers import dt_to_ms
 from app.services.account_detail.snapshots import capture_equity_snapshot
 from app.services.account_detail.sync import due_detail_datasets, sync_account_detail
 from app.services.adapters.factory import create_exchange_adapter
-from app.services.adapters.base import BalanceInfo, ExchangeAPIError, get_collateral_balance
+from app.services.adapters.base import BalanceInfo, ExchangeAPIError, get_collateral_balance, safe_decimal
 from app.services.analysis.pa_analyzer import PAAnalyzer
 from app.services.engine.cashflow import cash_flow_is_fresh, fetch_today_net_flow
 from app.core.time_util import BEIJING_TZ
@@ -73,6 +73,35 @@ def _is_rate_limit_error(exc: BaseException) -> bool:
         or "[-1003]" in text
         or "[-1015]" in text
     )
+
+
+def _is_disabled_flag(obj: Any) -> bool:
+    flag = getattr(obj, "is_enabled", True)
+    return isinstance(flag, (bool, int)) and not flag
+
+
+def _stored_positions_all_zero(raw: Any) -> bool:
+    """Return True only when stored positions_json parses cleanly and has no nonzero position."""
+    if not isinstance(raw, str) or not raw.strip():
+        return False
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(parsed, list):
+        return False
+    for entry in parsed:
+        if not isinstance(entry, dict):
+            return False
+        qty = safe_decimal(entry.get("pos"))
+        if qty is None or qty != 0:
+            return False
+        for extra_key in ("availPos", "positionAmt", "qty", "size"):
+            if extra_key in entry and entry[extra_key] is not None:
+                extra_qty = safe_decimal(entry[extra_key])
+                if extra_qty is None or extra_qty != 0:
+                    return False
+    return True
 
 
 def _parse_copy_count(value: Any) -> Optional[int]:
@@ -479,6 +508,12 @@ class EngineOrchestrator:
                     lead = await db.get(LeadSource, binding.lead_id)
                     account = await db.get(TradingAccount, binding.account_id)
                     if lead is None or account is None:
+                        return
+                    if (
+                        _is_disabled_flag(account)
+                        and _is_disabled_flag(binding)
+                        and _stored_positions_all_zero(getattr(account, "positions_json", None))
+                    ):
                         return
                     proxies = list((await db.scalars(select(ProxyNode).order_by(ProxyNode.priority))).all())
                     resilience_cfg = await self.router._get_config(db, "resilience", DEFAULT_SYSTEM_CONFIG["resilience"])

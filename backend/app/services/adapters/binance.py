@@ -48,6 +48,10 @@ class BinanceAdapter(BaseExchangeAdapter):
     # SAPI（钱包类接口）不在 fapi 域名上：充值/提现/划转历史都在 api 域名。
     SAPI_URL = "https://api.binance.com"
     SAPI_TESTNET_URL = "https://testnet.binance.vision"
+    _POSITIONS_CACHE_TTL = 3.0
+    _OPEN_ORDERS_CACHE_TTL = 5.0
+    _ACCOUNT_CACHE_TTL = 3.0
+    _TIME_SYNC_CACHE_TTL = 300.0
 
     def __init__(
         self,
@@ -63,6 +67,21 @@ class BinanceAdapter(BaseExchangeAdapter):
         self.secret_key = credentials.get("secret_key", "").strip()
         self.base_url = self.TESTNET_URL if environment == "demo" else self.LIVE_URL
         self.sapi_url = self.SAPI_TESTNET_URL if environment == "demo" else self.SAPI_URL
+        self._cache_epoch: int = 0
+        self._positions_cache: Optional[tuple[float, List[ExchangePosition]]] = None
+        self._open_orders_cache: Optional[tuple[float, tuple[List[Dict[str, Any]], List[Dict[str, Any]]]]] = None
+        self._account_cache: Optional[tuple[float, Dict[str, Any]]] = None
+        self._time_sync_cache: Optional[tuple[float, int]] = None
+        self._positions_lock = asyncio.Lock()
+        self._open_orders_lock = asyncio.Lock()
+        self._account_lock = asyncio.Lock()
+        self._time_sync_lock = asyncio.Lock()
+
+    def _invalidate_read_caches(self) -> None:
+        self._cache_epoch += 1
+        self._positions_cache = None
+        self._open_orders_cache = None
+        self._account_cache = None
 
     def _sign_query(self, params: Dict[str, Any]) -> str:
         clean = [(k, v) for k, v in params.items() if v is not None]
@@ -127,6 +146,8 @@ class BinanceAdapter(BaseExchangeAdapter):
                         if code in ("-1003", "-1015"):
                             self._note_rate_limit(resp, auth)
                         raise api_error("binance", code, msg, data, resp.status_code)
+                    if method != "GET":
+                        self._invalidate_read_caches()
                     return data
                 except ExchangeAPIError:
                     raise
@@ -169,9 +190,23 @@ class BinanceAdapter(BaseExchangeAdapter):
             "assetBalances": getattr(bal, "asset_balances", {}),
         }
 
+    async def _get_account_payload(self) -> Any:
+        cached = self._account_cache
+        if cached is not None and time.monotonic() - cached[0] < self._ACCOUNT_CACHE_TTL:
+            return cached[1]
+        async with self._account_lock:
+            cached = self._account_cache
+            if cached is not None and time.monotonic() - cached[0] < self._ACCOUNT_CACHE_TTL:
+                return cached[1]
+            epoch = self._cache_epoch
+            data = await self._request("GET", "/fapi/v2/account")
+            if isinstance(data, dict) and self._cache_epoch == epoch:
+                self._account_cache = (time.monotonic(), data)
+            return data
+
     async def get_usdt_balance(self) -> BalanceInfo:
         """Legacy portfolio display, not a contract's usable collateral."""
-        data = await self._request("GET", "/fapi/v2/account")
+        data = await self._get_account_payload()
         assets = {str(item.get("asset") or "").upper(): item for item in data.get("assets") or []}
         usdt = assets.get("USDT", {})
         usdc = assets.get("USDC", {})
@@ -222,7 +257,7 @@ class BinanceAdapter(BaseExchangeAdapter):
         # /fapi/v2/account 本身带 multiAssetsMargin，不再单独调高权重的
         # /fapi/v1/multiAssetsMargin，避免每次余额检查多花一份限流额度。
         started = time.monotonic()
-        data = await self._request("GET", "/fapi/v2/account")
+        data = await self._get_account_payload()
         if not isinstance(data, dict) or data.get("multiAssetsMargin") is not False:
             raise ValueError("Binance account collateral mode is missing or contradictory")
         if not 0 <= time.monotonic() - started <= 30:
@@ -287,64 +322,74 @@ class BinanceAdapter(BaseExchangeAdapter):
         )
 
     async def get_positions(self) -> List[ExchangePosition]:
-        data = await self._request("GET", "/fapi/v2/positionRisk")
-        positions: List[ExchangePosition] = []
-        for p in data or []:
-            amt = float(p.get("positionAmt") or 0.0)
-            if abs(amt) <= 0:
-                continue
-            sym = str(p.get("symbol") or "")
-            raw_ps = str(p.get("positionSide") or "BOTH").upper()
-            if raw_ps == "BOTH":
-                pos_side = "long" if amt > 0 else "short"
-            else:
-                pos_side = raw_ps.lower()
-            entry = float(p.get("entryPrice") or 0.0)
-            mark = float(p.get("markPrice") or entry)
-            notional = abs(float(p.get("notional") or (amt * mark)))
-            upl = float(p.get("unRealizedProfit") or 0.0)
-            lever = float(p.get("leverage") or 1.0)
-            mgn_mode = str(p.get("marginType") or "cross").lower()
-            margin_usd = float(p.get("initialMargin") or p.get("positionInitialMargin") or 0.0)
-            if margin_usd <= 0 and mgn_mode == "isolated":
-                margin_usd = float(p.get("isolatedWallet") or 0.0)
-            if margin_usd <= 0 and notional > 0 and lever > 0:
-                margin_usd = notional / lever
-            liq_price = safe_optional_float(p.get("liquidationPrice"), positive_only=True)
-            maint_margin = safe_optional_float(p.get("maintMargin"))
-            init_margin = safe_optional_float(p.get("initialMargin") or p.get("positionInitialMargin"))
-            open_order_im = safe_optional_float(p.get("openOrderInitialMargin"))
-            break_even = safe_optional_float(p.get("breakEvenPrice"), positive_only=True)
-            iso_wallet = safe_optional_float(p.get("isolatedWallet"), positive_only=(mgn_mode != "isolated"))
-            pos_margin_ratio = safe_optional_float(p.get("marginRatio"))
-            if pos_margin_ratio is None and mgn_mode == "isolated" and maint_margin is not None and iso_wallet and iso_wallet > 0:
-                pos_margin_ratio = maint_margin / iso_wallet
-            positions.append(
-                ExchangePosition(
-                    inst_id=sym,
-                    symbol=sym,
-                    pos_side=pos_side,
-                    mgn_mode=mgn_mode,
-                    pos=abs(amt),
-                    avail_pos=abs(amt),
-                    avg_px=entry,
-                    cur_px=mark,
-                    upl=upl,
-                    upl_ratio=(upl / margin_usd) if margin_usd > 0 else 0.0,
-                    notional_usd=notional,
-                    lever=lever,
-                    u_time=int(p.get("updateTime") or 0),
-                    margin_usd=margin_usd,
-                    liquidation_price=liq_price,
-                    maintenance_margin=maint_margin,
-                    initial_margin=init_margin,
-                    open_order_initial_margin=open_order_im,
-                    break_even_price=break_even,
-                    margin_ratio=pos_margin_ratio,
-                    isolated_wallet=iso_wallet,
+        cached = self._positions_cache
+        if cached is not None and time.monotonic() - cached[0] < self._POSITIONS_CACHE_TTL:
+            return cached[1]
+        async with self._positions_lock:
+            cached = self._positions_cache
+            if cached is not None and time.monotonic() - cached[0] < self._POSITIONS_CACHE_TTL:
+                return cached[1]
+            epoch = self._cache_epoch
+            data = await self._request("GET", "/fapi/v2/positionRisk")
+            positions: List[ExchangePosition] = []
+            for p in data or []:
+                amt = float(p.get("positionAmt") or 0.0)
+                if abs(amt) <= 0:
+                    continue
+                sym = str(p.get("symbol") or "")
+                raw_ps = str(p.get("positionSide") or "BOTH").upper()
+                if raw_ps == "BOTH":
+                    pos_side = "long" if amt > 0 else "short"
+                else:
+                    pos_side = raw_ps.lower()
+                entry = float(p.get("entryPrice") or 0.0)
+                mark = float(p.get("markPrice") or entry)
+                notional = abs(float(p.get("notional") or (amt * mark)))
+                upl = float(p.get("unRealizedProfit") or 0.0)
+                lever = float(p.get("leverage") or 1.0)
+                mgn_mode = str(p.get("marginType") or "cross").lower()
+                margin_usd = float(p.get("initialMargin") or p.get("positionInitialMargin") or 0.0)
+                if margin_usd <= 0 and mgn_mode == "isolated":
+                    margin_usd = float(p.get("isolatedWallet") or 0.0)
+                if margin_usd <= 0 and notional > 0 and lever > 0:
+                    margin_usd = notional / lever
+                liq_price = safe_optional_float(p.get("liquidationPrice"), positive_only=True)
+                maint_margin = safe_optional_float(p.get("maintMargin"))
+                init_margin = safe_optional_float(p.get("initialMargin") or p.get("positionInitialMargin"))
+                open_order_im = safe_optional_float(p.get("openOrderInitialMargin"))
+                break_even = safe_optional_float(p.get("breakEvenPrice"), positive_only=True)
+                iso_wallet = safe_optional_float(p.get("isolatedWallet"), positive_only=(mgn_mode != "isolated"))
+                pos_margin_ratio = safe_optional_float(p.get("marginRatio"))
+                if pos_margin_ratio is None and mgn_mode == "isolated" and maint_margin is not None and iso_wallet and iso_wallet > 0:
+                    pos_margin_ratio = maint_margin / iso_wallet
+                positions.append(
+                    ExchangePosition(
+                        inst_id=sym,
+                        symbol=sym,
+                        pos_side=pos_side,
+                        mgn_mode=mgn_mode,
+                        pos=abs(amt),
+                        avail_pos=abs(amt),
+                        avg_px=entry,
+                        cur_px=mark,
+                        upl=upl,
+                        upl_ratio=(upl / margin_usd) if margin_usd > 0 else 0.0,
+                        notional_usd=notional,
+                        lever=lever,
+                        u_time=int(p.get("updateTime") or 0),
+                        margin_usd=margin_usd,
+                        liquidation_price=liq_price,
+                        maintenance_margin=maint_margin,
+                        initial_margin=init_margin,
+                        open_order_initial_margin=open_order_im,
+                        break_even_price=break_even,
+                        margin_ratio=pos_margin_ratio,
+                        isolated_wallet=iso_wallet,
+                    )
                 )
-            )
-        return positions
+            if self._cache_epoch == epoch:
+                self._positions_cache = (time.monotonic(), positions)
+            return positions
 
     async def get_instruments(self, force_refresh: bool = False) -> Dict[str, InstrumentSpec]:
         cached = self._cached_instruments(force_refresh)
@@ -399,6 +444,7 @@ class BinanceAdapter(BaseExchangeAdapter):
             result = await self._request("POST", "/fapi/v1/leverage", params={"symbol": inst_id, "leverage": lever})
         except ExchangeAPIError:
             return False
+        self._invalidate_read_caches()
         if int(result.get("leverage") or 0) != lever:
             return False
         rows = await self._request("GET", "/fapi/v2/positionRisk", params={"symbol": inst_id})
@@ -460,6 +506,7 @@ class BinanceAdapter(BaseExchangeAdapter):
             params["newClientOrderId"] = cl_ord_id[:32]
 
         data = await self._request("POST", "/fapi/v1/order", params=params)
+        self._invalidate_read_caches()
         return OrderResult(
             ord_id=str(data.get("orderId") or ""),
             cl_ord_id=str(data.get("clientOrderId") or cl_ord_id or ""),
@@ -473,6 +520,7 @@ class BinanceAdapter(BaseExchangeAdapter):
         """撤销一笔普通挂单；撤单结果以随后的查单为准，失败时抛 ExchangeAPIError。"""
         await self._request("DELETE", "/fapi/v1/order",
                             params={"symbol": inst_id, "origClientOrderId": cl_ord_id})
+        self._invalidate_read_caches()
 
     async def get_order(
         self,
@@ -500,21 +548,47 @@ class BinanceAdapter(BaseExchangeAdapter):
             "raw": row,
         }
 
+    async def _get_open_orders_raw(self) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        cached = self._open_orders_cache
+        if cached is not None and time.monotonic() - cached[0] < self._OPEN_ORDERS_CACHE_TTL:
+            return cached[1]
+        async with self._open_orders_lock:
+            cached = self._open_orders_cache
+            if cached is not None and time.monotonic() - cached[0] < self._OPEN_ORDERS_CACHE_TTL:
+                return cached[1]
+            epoch = self._cache_epoch
+            ordinary = await self._request("GET", "/fapi/v1/openOrders")
+            conditional = await self._request("GET", "/fapi/v1/openAlgoOrders")
+            if isinstance(conditional, dict):
+                conditional = conditional.get("orders")
+            if not isinstance(ordinary, list) or not isinstance(conditional, list):
+                raise ValueError("Incomplete Binance pending-order inventory")
+            payload = (ordinary, conditional)
+            if self._cache_epoch == epoch:
+                self._open_orders_cache = (time.monotonic(), payload)
+            return payload
+
     async def get_open_orders(self) -> List[Dict[str, Any]]:
-        ordinary = await self._request("GET", "/fapi/v1/openOrders")
-        conditional = await self._request("GET", "/fapi/v1/openAlgoOrders")
-        if isinstance(conditional, dict):
-            conditional = conditional.get("orders")
-        if not isinstance(ordinary, list) or not isinstance(conditional, list):
-            raise ValueError("Incomplete Binance pending-order inventory")
+        ordinary, conditional = await self._get_open_orders_raw()
         return ordinary + conditional
 
     async def sync_time(self) -> int:
-        sent_ms = time.time() * 1000
-        data = await self._request("GET", "/fapi/v1/time", auth=False, retries=1)
-        if not data.get("serverTime"):
-            raise RuntimeError("Missing Binance server time")
-        return self._calibrate_time(int(data["serverTime"]), sent_ms)
+        cached = self._time_sync_cache
+        if cached is not None and time.monotonic() - cached[0] < self._TIME_SYNC_CACHE_TTL:
+            self._time_offset_ms = cached[1]
+            return cached[1]
+        async with self._time_sync_lock:
+            cached = self._time_sync_cache
+            if cached is not None and time.monotonic() - cached[0] < self._TIME_SYNC_CACHE_TTL:
+                self._time_offset_ms = cached[1]
+                return cached[1]
+            sent_ms = time.time() * 1000
+            data = await self._request("GET", "/fapi/v1/time", auth=False, retries=1)
+            if not data.get("serverTime"):
+                raise RuntimeError("Missing Binance server time")
+            offset = self._calibrate_time(int(data["serverTime"]), sent_ms)
+            self._time_sync_cache = (time.monotonic(), offset)
+            return offset
 
     async def get_futures_transfer_history(
         self, asset: str = "USDT",
@@ -588,6 +662,7 @@ class BinanceAdapter(BaseExchangeAdapter):
                 params["positionSide"] = "BOTH"
                 params["reduceOnly"] = "true"
             res = await self._request("POST", "/fapi/v1/algoOrder", params=params)
+            self._invalidate_read_caches()
             order_id = str(res.get("algoId") or "")
             if not order_id:
                 raise ExchangeAPIError(self.exchange, "AMBIGUOUS", "Missing protective order identity")
@@ -604,6 +679,7 @@ class BinanceAdapter(BaseExchangeAdapter):
                     try:
                         await self._request("DELETE", "/fapi/v1/algoOrder",
                             params={"symbol": inst_id, "algoId": out["tpOrderId"]})
+                        self._invalidate_read_caches()
                     except Exception as rollback_error:
                         logger.error("TP rollback failed for %s (%s)", inst_id, type(rollback_error).__name__)
                         raise RuntimeError("SL placement failed and TP rollback failed; reconcile protective orders") from rollback_error
@@ -627,6 +703,7 @@ class BinanceAdapter(BaseExchangeAdapter):
                         "/fapi/v1/algoOrder",
                         params={"symbol": inst_id, "algoId": o["algoId"]},
                     )
+                    self._invalidate_read_caches()
                     cancelled = True
             return cancelled
         except Exception as exc:
@@ -717,7 +794,7 @@ class BinanceAdapter(BaseExchangeAdapter):
         return quantiles
 
     async def get_account_risk_snapshot(self) -> AccountRiskInfo:
-        acct = await self._request("GET", "/fapi/v2/account")
+        acct = await self._get_account_payload()
         if not isinstance(acct, dict):
             raise ValueError("Invalid Binance account risk snapshot")
         dual_side: Optional[bool] = None
@@ -1206,12 +1283,7 @@ class BinanceAdapter(BaseExchangeAdapter):
         )
 
     async def get_open_orders_normalized(self) -> List[OpenOrderEntry]:
-        ordinary = await self._request("GET", "/fapi/v1/openOrders")
-        conditional = await self._request("GET", "/fapi/v1/openAlgoOrders")
-        if isinstance(conditional, dict):
-            conditional = conditional.get("orders")
-        if not isinstance(ordinary, list) or not isinstance(conditional, list):
-            raise ValueError("Incomplete Binance pending-order inventory")
+        ordinary, conditional = await self._get_open_orders_raw()
 
         entries: List[OpenOrderEntry] = []
         for o in ordinary:
