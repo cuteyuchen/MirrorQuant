@@ -14,6 +14,9 @@ CATEGORY_HOLD = "hold_existing"
 CATEGORY_EXCLUDED = "excluded"
 
 READY_CATEGORIES = frozenset({CATEGORY_LONG_READY, CATEGORY_SHORT_READY})
+OPPORTUNITY_CATEGORIES = frozenset({
+    CATEGORY_LONG_READY, CATEGORY_SHORT_READY, CATEGORY_WAIT_LONG, CATEGORY_WAIT_SHORT,
+})
 ALL_CATEGORIES = frozenset({
     CATEGORY_LONG_READY, CATEGORY_SHORT_READY, CATEGORY_WAIT_LONG, CATEGORY_WAIT_SHORT,
     CATEGORY_PULLBACK_WATCH, CATEGORY_REBOUND_WATCH, CATEGORY_HOLD, CATEGORY_EXCLUDED,
@@ -411,6 +414,251 @@ def correlation_hint(symbol: str) -> Optional[str]:
     return CORRELATION_LABELS.get(group) if group else None
 
 
+def _bias_4h(indicators: Dict[str, Any]) -> str:
+    direction = derive_direction(indicators)
+    return "up" if direction == "long" else "down" if direction == "short" else "neutral"
+
+
+def _bias_1h(indicators: Dict[str, Any]) -> str:
+    price = _positive(indicators.get("last_close_1h"))
+    ema20 = _positive(indicators.get("ema20_1h"))
+    ema50 = _positive(indicators.get("ema50_1h"))
+    if not price or not ema20 or not ema50:
+        return "neutral"
+    if price > ema20 and price > ema50:
+        return "up"
+    if price < ema20 and price < ema50:
+        return "down"
+    return "neutral"
+
+
+def funding_assessment(rate: Optional[float]) -> str:
+    """Deterministic funding rate assessment label."""
+    value = _finite(rate)
+    if value is None:
+        return "缺失"
+    if abs(value) > 0.003:
+        return "极端"
+    if abs(value) >= 0.0005:
+        return "偏热"
+    return "正常"
+
+
+def _build_technical_analysis(indicators: Dict[str, Any]) -> Dict[str, Any]:
+    bias_4h = _bias_4h(indicators)
+    bias_1h = _bias_1h(indicators)
+    rsi_1h = _round(_finite(indicators.get("rsi14_1h")), 2)
+    rsi_4h = _round(_finite(indicators.get("rsi14_4h")), 2)
+    macd_hist_1h = _round(_finite(indicators.get("macd_hist_1h")), 6)
+    macd_hist_4h = _round(_finite(indicators.get("macd_hist_4h")), 6)
+    volume_ratio_1h = _round(_finite(indicators.get("volume_ratio_1h")), 2)
+
+    if bias_4h == "neutral" and bias_1h == "neutral" and rsi_1h is None and rsi_4h is None:
+        summary = "行情或技术指标数据不足，暂无法形成完整技术结论。"
+    else:
+        bias_4h_label = {"up": "4小时多头排列", "down": "4小时空头排列", "neutral": "4小时趋势震荡"}[bias_4h]
+        bias_1h_label = {"up": "1小时站上均线", "down": "1小时承压均线下方", "neutral": "1小时方向中性"}[bias_1h]
+        details = []
+        if rsi_4h is not None:
+            details.append(f"4小时RSI {rsi_4h:.1f}")
+        if rsi_1h is not None:
+            details.append(f"1小时RSI {rsi_1h:.1f}")
+        if volume_ratio_1h is not None:
+            details.append(f"1小时量比 {volume_ratio_1h:.2f}")
+        if macd_hist_1h is not None:
+            details.append("1小时MACD柱翻正" if macd_hist_1h > 0 else "1小时MACD柱为负" if macd_hist_1h < 0 else "1小时MACD走平")
+        tail = f"，{'、'.join(details)}" if details else ""
+        summary = f"{bias_4h_label}，{bias_1h_label}{tail}。"
+
+    return {
+        "bias_4h": bias_4h,
+        "bias_1h": bias_1h,
+        "rsi_1h": rsi_1h,
+        "rsi_4h": rsi_4h,
+        "macd_hist_1h": macd_hist_1h,
+        "macd_hist_4h": macd_hist_4h,
+        "volume_ratio_1h": volume_ratio_1h,
+        "summary": summary,
+    }
+
+
+def _build_funding_analysis(funding_rate: Optional[float], open_interest: Optional[float] = None) -> Dict[str, Any]:
+    rate = _round(_finite(funding_rate), 8)
+    oi = _round(_finite(open_interest), 4)
+    return {
+        "rate": rate,
+        "open_interest": oi,
+        "assessment": funding_assessment(rate),
+    }
+
+
+def _build_sentiment_analysis(indicators: Dict[str, Any], funding_rate: Optional[float]) -> Dict[str, Any]:
+    """Composite sentiment synthesized solely from RSI, Bollinger position, volume ratio, and funding rate."""
+    rsi_4h = _finite(indicators.get("rsi14_4h"))
+    rsi_1h = _finite(indicators.get("rsi14_1h"))
+    boll = _finite(indicators.get("bollinger_position_4h"))
+    vol = _finite(indicators.get("volume_ratio_1h"))
+    rate = _finite(funding_rate)
+
+    rsi_values = [value for value in (rsi_4h, rsi_1h) if value is not None]
+    rsi_avg = sum(rsi_values) / len(rsi_values) if rsi_values else None
+
+    if rsi_avg is None and boll is None and vol is None and rate is None:
+        return {
+            "score": 0,
+            "label": "中性",
+            "summary": "由强弱指标/布林位置/量比/资金费率指标合成（非新闻情绪）：输入均缺失，情绪暂取中性（0分）。",
+        }
+
+    raw_score = 0.0
+    if rsi_avg is not None:
+        raw_score += max(-40.0, min(40.0, ((rsi_avg - 50.0) / 30.0) * 40.0))
+    if boll is not None:
+        raw_score += max(-35.0, min(35.0, (boll - 0.5) * 60.0))
+    if vol is not None and vol > 1.0:
+        sign = 1.0 if raw_score > 3.0 else (-1.0 if raw_score < -3.0 else 0.0)
+        raw_score += sign * min(15.0, (vol - 1.0) * 15.0)
+    if rate is not None:
+        raw_score += max(-15.0, min(15.0, rate * 10000.0))
+
+    score = int(round(max(-100.0, min(100.0, raw_score))))
+    overheated = score >= 55 or (rsi_4h is not None and rsi_4h >= 70) or (boll is not None and boll >= 0.95) or (rate is not None and rate > 0.003)
+    oversold = score <= -55 or (rsi_4h is not None and rsi_4h <= 30) or (boll is not None and boll <= 0.05) or (rate is not None and rate < -0.003)
+    if overheated:
+        label = "过热"
+    elif oversold:
+        label = "极度偏空"
+    elif score >= 20:
+        label = "偏多"
+    elif score <= -20:
+        label = "偏空"
+    else:
+        label = "中性"
+
+    available = []
+    if rsi_avg is not None:
+        available.append(f"强弱指标均值 {rsi_avg:.1f}")
+    if boll is not None:
+        available.append(f"布林位置 {boll:.2f}")
+    if vol is not None:
+        available.append(f"量比 {vol:.2f}")
+    if rate is not None:
+        available.append(f"资金费率 {rate * 100:.3f}%")
+    summary = f"由强弱指标/布林位置/量比/资金费率合成（非新闻情绪；可用项：{'、'.join(available)}），判定为{label}（{score}分）。"
+    return {"score": score, "label": label, "summary": summary}
+
+
+def build_analysis(
+    indicators: Dict[str, Any],
+    funding_rate: Optional[float] = None,
+    open_interest: Optional[float] = None,
+) -> Dict[str, Any]:
+    return {
+        "technical": _build_technical_analysis(indicators),
+        "funding": _build_funding_analysis(funding_rate, open_interest),
+        "sentiment": _build_sentiment_analysis(indicators, funding_rate),
+    }
+
+
+def compute_execution_score(
+    *,
+    category: str,
+    direction: str,
+    data_quality: str,
+    confidence: float,
+    rr: Optional[float],
+    volume: Optional[float],
+    confirmed_1h: bool,
+    pullback_confirmed: bool,
+    indicators: Dict[str, Any],
+    target2: Optional[float],
+) -> int:
+    if data_quality == "error":
+        return 0
+    if category in READY_CATEGORIES:
+        score = 70.0
+        score += max(0.0, min(1.0, (confidence - 0.60) / 0.35)) * 12.0
+        if rr is not None:
+            score += max(0.0, min(1.0, (rr - 1.5) / 2.5)) * 9.0
+        if volume is not None:
+            score += 5.0 if volume >= 1.5 else (3.0 if volume >= 1.2 else (1.0 if volume >= 0.9 else 0.0))
+        macd_1h = _finite(indicators.get("macd_hist_1h"))
+        macd_4h = _finite(indicators.get("macd_hist_4h"))
+        macd_aligned = (
+            (direction == "long" and ((macd_1h or 0.0) > 0 or (macd_4h or 0.0) > 0))
+            or (direction == "short" and ((macd_1h or 0.0) < 0 or (macd_4h or 0.0) < 0))
+        )
+        if macd_aligned:
+            score += 2.0
+        if target2 is not None:
+            score += 2.0
+        return int(max(70, min(100, round(score))))
+    if category in (CATEGORY_WAIT_LONG, CATEGORY_WAIT_SHORT):
+        score = 54.0 if confirmed_1h else 43.0
+        if rr is not None and rr >= 1.5:
+            score += max(0.0, min(1.0, (rr - 1.5) / 2.5)) * 8.0
+        if volume is not None:
+            score += 4.0 if volume >= 1.2 else (2.0 if volume >= 0.9 else 0.0)
+        if pullback_confirmed:
+            score += 3.0
+        return int(max(40, min(69, round(score))))
+    if category in (CATEGORY_PULLBACK_WATCH, CATEGORY_REBOUND_WATCH):
+        score = 22.0
+        if data_quality != "suspect":
+            score += 4.0
+        if confirmed_1h:
+            score += 4.0
+        if rr is not None and rr >= 1.5:
+            score += 4.0
+        elif rr is not None and rr >= 1.0:
+            score += 2.0
+        if pullback_confirmed:
+            score += 3.0
+        if volume is not None and volume >= 1.0:
+            score += 2.0
+        return int(max(20, min(39, round(score))))
+    if category == CATEGORY_HOLD:
+        return 15 if data_quality == "ok" else 10
+    return 5 if data_quality == "suspect" else 10
+
+
+def _finalize_classification(
+    base: Dict[str, Any],
+    *,
+    indicators: Dict[str, Any],
+    funding_rate: Optional[float],
+    open_interest: Optional[float],
+    data_issues: Sequence[str],
+    confirmed_1h: bool = False,
+    pullback_confirmed: bool = False,
+) -> Dict[str, Any]:
+    quality = base.get("data_quality") or "ok"
+    issues = list(dict.fromkeys(str(item) for item in data_issues if item))
+    if quality == "error":
+        reliability = 0
+    elif quality == "suspect":
+        reliability = 55 if len(issues) <= 1 else 35
+    else:
+        reliability = 100
+    base["data_reliability"] = reliability
+    base["data_issues"] = issues
+    base["is_opportunity"] = base.get("category") in OPPORTUNITY_CATEGORIES
+    base["execution_score"] = compute_execution_score(
+        category=str(base.get("category") or CATEGORY_EXCLUDED),
+        direction=str(base.get("direction") or "neutral"),
+        data_quality=quality,
+        confidence=float(base.get("confidence") or 0.0),
+        rr=_finite(base.get("rr")),
+        volume=_finite(indicators.get("volume_ratio_1h")),
+        confirmed_1h=confirmed_1h,
+        pullback_confirmed=pullback_confirmed,
+        indicators=indicators,
+        target2=_positive(base.get("target2")),
+    )
+    base["analysis"] = build_analysis(indicators, funding_rate, open_interest)
+    return base
+
+
 def classify(
     *,
     symbol: str,
@@ -420,6 +668,7 @@ def classify(
     equity: float = 0.0,
     held_side: Optional[str] = None,
     funding_rate: Optional[float] = None,
+    open_interest: Optional[float] = None,
     api_error: Optional[str] = None,
     data_error: Optional[str] = None,
     risk_pct: float = 1.0,
@@ -433,25 +682,23 @@ def classify(
         "data_quality": "ok", "reasons": [], "invalidations": [], "risk_notes": [],
     }
     if api_error:
-        base["reasons"] = [f"行情接口失败：{data_error or api_error}"]
+        detail = f"行情接口失败：{data_error or api_error}"
+        base["reasons"] = [detail]
         base["data_quality"] = "error"
-        return base
+        return _finalize_classification(
+            base, indicators=indicators, funding_rate=funding_rate,
+            open_interest=open_interest, data_issues=[detail],
+        )
     market_price = _positive(indicators.get("last_close_1h")) or _positive(indicators.get("last_close_4h"))
     if market_price is None:
+        missing_msg = "行情数据缺失：未取得已收线现价（无数据）"
         base["data_quality"] = "error"
-        base["reasons"] = ["行情数据缺失：未取得已收线现价（无数据）"]
-        return base
-    if held_side:
-        base["direction"] = held_side.lower()
-        base["category"] = CATEGORY_HOLD
-        base["price"] = _round(market_price)
-        base["confidence"] = 0.5
-        base["reasons"] = ["账户已有该标的持仓，只给止损跟随提示，不给加仓结论"]
-        base["risk_notes"] = ["按当前结构位或 ATR 地板跟随止损，不新增仓位"]
-        return base
+        base["reasons"] = [missing_msg]
+        return _finalize_classification(
+            base, indicators=indicators, funding_rate=funding_rate,
+            open_interest=open_interest, data_issues=[missing_msg],
+        )
 
-    direction = derive_direction(indicators)
-    base["direction"] = direction
     quality_reasons: List[str] = []
     if indicators.get("jump_suspect_4h"):
         base["data_quality"] = "suspect"
@@ -459,11 +706,29 @@ def classify(
     if funding_rate is not None and abs(float(funding_rate)) > 0.003:
         base["data_quality"] = "suspect" if base["data_quality"] == "ok" else base["data_quality"]
         quality_reasons.append(f"资金费率绝对值过高（{float(funding_rate) * 100:.3f}%），信号降级")
+
+    if held_side:
+        base["direction"] = held_side.lower()
+        base["category"] = CATEGORY_HOLD
+        base["price"] = _round(market_price)
+        base["confidence"] = 0.5
+        base["reasons"] = ["账户已有该标的持仓，只给止损跟随提示，不给加仓结论"]
+        base["risk_notes"] = ["按当前结构位或 ATR 地板跟随止损，不新增仓位"]
+        return _finalize_classification(
+            base, indicators=indicators, funding_rate=funding_rate,
+            open_interest=open_interest, data_issues=quality_reasons,
+        )
+
+    direction = derive_direction(indicators)
+    base["direction"] = direction
     if direction == "neutral":
         base["category"] = CATEGORY_EXCLUDED
         base["price"] = _round(indicators.get("last_close_1h") or indicators.get("last_close_4h"))
         base["reasons"] = quality_reasons + ["4小时收盘未形成 EMA20/50 同向排列"]
-        return base
+        return _finalize_classification(
+            base, indicators=indicators, funding_rate=funding_rate,
+            open_interest=open_interest, data_issues=quality_reasons,
+        )
 
     plan = build_plan(direction, indicators, candles_1h, equity=equity, risk_pct=risk_pct)
     for key in ("price", "trigger_price", "stop_price", "target1", "target2", "rr", "suggested_notional", "worst_loss"):
@@ -477,26 +742,42 @@ def classify(
         base["category"] = CATEGORY_PULLBACK_WATCH if direction == "long" else CATEGORY_REBOUND_WATCH
         base["confidence"] = 0.25
         base["invalidations"] = ["异常跳变或资金费率恢复前不视为可开仓"]
-        return base
+        return _finalize_classification(
+            base, indicators=indicators, funding_rate=funding_rate,
+            open_interest=open_interest, data_issues=quality_reasons,
+            confirmed_1h=confirmed, pullback_confirmed=pullback_confirmed,
+        )
     if rr is None or rr < 1.5:
         base["category"] = CATEGORY_PULLBACK_WATCH if direction == "long" else CATEGORY_REBOUND_WATCH
         base["confidence"] = 0.3
         base["reasons"].append(f"盈亏比 {rr:.2f} 低于 1.5，不得判可开" if rr is not None else "无法计算盈亏比，不得判可开")
         base["invalidations"] = ["目标一与止损距离改善、盈亏比达到 1.5 以上前不执行"]
-        return base
+        return _finalize_classification(
+            base, indicators=indicators, funding_rate=funding_rate,
+            open_interest=open_interest, data_issues=quality_reasons,
+            confirmed_1h=confirmed, pullback_confirmed=pullback_confirmed,
+        )
     if not _momentum_ready(direction, indicators):
         base["category"] = CATEGORY_PULLBACK_WATCH if direction == "long" else CATEGORY_REBOUND_WATCH
         base["confidence"] = 0.3
         base["reasons"].append("RSI/布林/20周期高低点数据不足，按数据不足处理为观察")
         base["invalidations"] = ["补齐 4 小时动量指标前不判可开"]
-        return base
+        return _finalize_classification(
+            base, indicators=indicators, funding_rate=funding_rate,
+            open_interest=open_interest, data_issues=quality_reasons,
+            confirmed_1h=confirmed, pullback_confirmed=pullback_confirmed,
+        )
     heat = overheat_reason(direction, indicators, pullback_confirmed=pullback_confirmed)
     if heat:
         base["category"] = CATEGORY_PULLBACK_WATCH if direction == "long" else CATEGORY_REBOUND_WATCH
         base["confidence"] = 0.3
         base["reasons"].append(heat)
         base["invalidations"] = ["动量回落或出现有效回踩/反抽确认前不追价"]
-        return base
+        return _finalize_classification(
+            base, indicators=indicators, funding_rate=funding_rate,
+            open_interest=open_interest, data_issues=quality_reasons,
+            confirmed_1h=confirmed, pullback_confirmed=pullback_confirmed,
+        )
     if confirmed and pullback_confirmed:
         base["category"] = CATEGORY_LONG_READY if direction == "long" else CATEGORY_SHORT_READY
         base["confidence"] = min(0.95, 0.55 + min(rr, 4.0) * 0.08 + (0.08 if (volume or 0) >= 1.2 else 0.0))
@@ -519,7 +800,11 @@ def classify(
             base["invalidations"] = ["15分钟收盘收回触发区并守住结构位前不执行"]
     if volume is not None:
         base["reasons"].append(f"1小时量比 {volume:.2f}")
-    return base
+    return _finalize_classification(
+        base, indicators=indicators, funding_rate=funding_rate,
+        open_interest=open_interest, data_issues=quality_reasons,
+        confirmed_1h=confirmed, pullback_confirmed=pullback_confirmed,
+    )
 
 
 def summarize_category_counts(signals: Iterable[Dict[str, Any]]) -> Dict[str, int]:

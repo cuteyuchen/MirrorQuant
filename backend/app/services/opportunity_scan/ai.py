@@ -126,7 +126,9 @@ def build_prompt(signals: Iterable[Dict[str, Any]], experience_rules: Iterable[s
             "stop_price": signal.get("stop_price"), "target1": signal.get("target1"),
             "target2": signal.get("target2"), "rr": signal.get("rr"),
             "suggested_notional": signal.get("suggested_notional"), "worst_loss": signal.get("worst_loss"),
-            "confidence": signal.get("confidence"), "data_quality": signal.get("data_quality"),
+            "confidence": signal.get("confidence"), "execution_score": signal.get("execution_score"),
+            "data_quality": signal.get("data_quality"), "data_reliability": signal.get("data_reliability"),
+            "data_issues": signal.get("data_issues"), "analysis": signal.get("analysis"),
             "reasons": signal.get("reasons"), "correlation_hint": signal.get("correlation_hint"),
         })
     rules = list(experience_rules)

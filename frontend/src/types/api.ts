@@ -892,6 +892,31 @@ export interface OpportunityAIJudgement {
   invalidations: string[];
   riskNotes: string[];
 }
+export interface OpportunityTechnicalAnalysis {
+  bias_4h: "up" | "down" | "neutral";
+  bias_1h: "up" | "down" | "neutral";
+  rsi_1h: number | null;
+  rsi_4h: number | null;
+  macd_hist_1h: number | null;
+  macd_hist_4h: number | null;
+  volume_ratio_1h: number | null;
+  summary: string;
+}
+export interface OpportunityFundingAnalysis {
+  rate: number | null;
+  open_interest: number | null;
+  assessment: string;
+}
+export interface OpportunitySentimentAnalysis {
+  score: number;
+  label: string;
+  summary: string;
+}
+export interface OpportunityAnalysis {
+  technical: OpportunityTechnicalAnalysis;
+  funding: OpportunityFundingAnalysis;
+  sentiment: OpportunitySentimentAnalysis;
+}
 export interface OpportunitySignal {
   id: number;
   symbol: string;
@@ -915,14 +940,29 @@ export interface OpportunitySignal {
   invalidations: string[];
   riskNotes: string[];
   dataQuality: string;
+  executionScore: number;
+  dataReliability: number;
+  dataIssues: string[];
+  analysis: OpportunityAnalysis;
+  isOpportunity: boolean;
 }
 export interface OpportunityScan {
   id: number;
   createdAt: string | null;
   trigger: "scheduled" | "manual";
   status: string;
-  summary: { counts?: Record<string, number>; total?: number; ready?: number; equity?: number;
-    aiStatus?: string; suspect?: number; errors?: number };
+  summary: {
+    counts?: Record<string, number>;
+    total?: number;
+    ready?: number;
+    opportunities?: number;
+    equity?: number;
+    aiStatus?: string;
+    suspect?: number;
+    errors?: number;
+    dataIssues?: number;
+    pool?: { coin: number; equity: number };
+  };
   error: string | null;
   signals: OpportunitySignal[];
 }

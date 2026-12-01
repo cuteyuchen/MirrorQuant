@@ -10,6 +10,8 @@ from app.services.proxy.manager import ProxyManager
 
 FAPI_PRIMARY = "https://www.binance.com"
 FAPI_FALLBACK = "https://fapi.binance.com"
+COIN_POOL_SIZE = 5
+EQUITY_POOL_SIZE = 10
 TIMEFRAME_LIMIT = {"15m": 300, "1h": 220, "4h": 220, "1d": 60}
 FALLBACK_EQUITY_SYMBOLS = (
     "NVDAUSDT", "TSLAUSDT", "AAPLUSDT", "MSFTUSDT", "AMZNUSDT", "METAUSDT",
@@ -122,7 +124,7 @@ def is_equity_contract(item: Dict[str, Any]) -> bool:
 
 
 def select_symbol_pool(info: Iterable[Dict[str, Any]], tickers: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Top 5 coin and top 10 equity USDT perpetuals by 24h quote volume."""
+    """Top COIN_POOL_SIZE coin and top EQUITY_POOL_SIZE equity USDT perpetuals by 24h quote volume."""
     ticker_map = {str(t.get("symbol") or "").upper(): t for t in tickers}
     rows = []
     for item in info:
@@ -140,15 +142,15 @@ def select_symbol_pool(info: Iterable[Dict[str, Any]], tickers: Iterable[Dict[st
             continue
         rows.append({"symbol": symbol, "asset_class": "EQUITY" if is_equity_contract(item) else "COIN",
                      "quote_volume": volume})
-    coins = sorted((r for r in rows if r["asset_class"] == "COIN"), key=lambda r: r["quote_volume"], reverse=True)[:5]
-    equities = sorted((r for r in rows if r["asset_class"] == "EQUITY"), key=lambda r: r["quote_volume"], reverse=True)[:10]
+    coins = sorted((r for r in rows if r["asset_class"] == "COIN"), key=lambda r: r["quote_volume"], reverse=True)[:COIN_POOL_SIZE]
+    equities = sorted((r for r in rows if r["asset_class"] == "EQUITY"), key=lambda r: r["quote_volume"], reverse=True)[:EQUITY_POOL_SIZE]
     if not equities:
         # 分类字段缺失时使用内置美股合约名单兜底；成交额缺失的标的仍会单独排除并记录原因。
         existing = {r["symbol"] for r in rows}
         for symbol in FALLBACK_EQUITY_SYMBOLS:
             if symbol in existing and not any(r["symbol"] == symbol for r in coins):
                 equities.append({"symbol": symbol, "asset_class": "EQUITY", "quote_volume": 0.0})
-            if len(equities) >= 10:
+            if len(equities) >= EQUITY_POOL_SIZE:
                 break
     return coins + equities
 

@@ -1,27 +1,35 @@
 from __future__ import annotations
 
 import json
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from app.services.opportunity_scan.ai import AIError, validate_ai_item, validate_ai_response
+from app.services.opportunity_scan.ai import AIError, build_prompt, validate_ai_item, validate_ai_response
+from app.services.opportunity_scan.market import COIN_POOL_SIZE, EQUITY_POOL_SIZE, select_symbol_pool
 from app.services.opportunity_scan.outcomes import derive_experience_rules, evaluate_signal
 from app.services.opportunity_scan.rules import (
-    CATEGORY_EXCLUDED, CATEGORY_LONG_READY, CATEGORY_PULLBACK_WATCH, CATEGORY_REBOUND_WATCH,
+    CATEGORY_EXCLUDED, CATEGORY_HOLD, CATEGORY_LONG_READY, CATEGORY_PULLBACK_WATCH, CATEGORY_REBOUND_WATCH,
     CATEGORY_SHORT_READY, CATEGORY_WAIT_LONG, CATEGORY_WAIT_SHORT, classify, correlation_group,
     group_ready_signals,
 )
 
 
-def _candles(count: int, start: float, step: float, *, volume: float = 100.0):
+def _candles(count: int, start: float, step: float, *, volume: float = 100.0,
+             end_ms: int | None = None, interval_ms: int = 3600_000):
     rows = []
     price = start
+    origin = (end_ms - count * interval_ms) if end_ms is not None else 0
     for index in range(count):
         opened = price
         price = start + step * (index + 1)
-        rows.append({"ot": index * 3600_000, "o": opened, "h": max(opened, price) * 1.002,
-                     "l": min(opened, price) * 0.998, "c": price, "v": volume})
+        ot = origin + index * interval_ms
+        row = {"ot": ot, "o": opened, "h": max(opened, price) * 1.002,
+               "l": min(opened, price) * 0.998, "c": price, "v": volume}
+        if end_ms is not None:
+            row["ct"] = ot + interval_ms - 1
+        rows.append(row)
     return rows
 
 
@@ -343,9 +351,10 @@ class _FakeMarket:
     async def klines(self, symbol, interval, limit):
         # 4h/1d 的长期趋势更强，1h 的近端结构留出足够目标空间；15m 供结果评估。
         scale = {"15m": 0.1, "1h": 0.2, "4h": 0.8, "1d": 3.0}.get(interval, 0.2)
+        interval_ms = {"15m": 900_000, "1h": 3600_000, "4h": 14_400_000, "1d": 86_400_000}.get(interval, 3600_000)
         step = scale if symbol != "ETHUSDT" else -scale
         base = 100.0 if symbol != "ETHUSDT" else 200.0
-        return _candles(limit, base, step)
+        return _candles(limit, base, step, end_ms=int(time.time() * 1000), interval_ms=interval_ms)
 
     async def funding_rate(self, symbol):
         return 0.0001
@@ -398,6 +407,11 @@ async def test_scan_persists_rules_without_ai_and_holds_existing_position(async_
         assert by_symbol["ETHUSDT"]["category"] == "hold_existing"
         assert by_symbol["NVDAUSDT"]["assetClass"] == "EQUITY"
         assert all(row["aiStatus"] in ("disabled", "no_candidates") for row in latest["signals"])
+        assert latest["summary"]["pool"] == {"coin": COIN_POOL_SIZE, "equity": EQUITY_POOL_SIZE}
+        assert latest["summary"]["opportunities"] == 0
+        assert latest["summary"]["dataIssues"] == 0
+        assert by_symbol["BTCUSDT"]["dataReliability"] == 100
+        assert by_symbol["BTCUSDT"]["analysis"]["funding"]["open_interest"] == pytest.approx(1234.0)
 
 
 @pytest.mark.asyncio
@@ -487,3 +501,352 @@ async def test_notify_dedup_and_correlation_aggregation(async_client, monkeypatc
     assert "SKHYNIXUSDT" in message and "SOXSUSDT" in message
     assert "同方向相关" in message and "合计最坏亏损 300.00" in message
     assert "QQQUSDT" not in message
+
+
+def test_select_symbol_pool_caps_coins_at_5_and_equities_at_10():
+    assert COIN_POOL_SIZE == 5
+    assert EQUITY_POOL_SIZE == 10
+    info = [
+        {"symbol": f"COIN{i}USDT", "quoteAsset": "USDT", "contractType": "PERPETUAL", "status": "TRADING"}
+        for i in range(8)
+    ] + [
+        {"symbol": f"EQ{i}USDT", "quoteAsset": "USDT", "contractType": "TRADIFI_PERPETUAL",
+         "underlyingType": "EQUITY", "status": "TRADING"}
+        for i in range(14)
+    ]
+    tickers = [
+        {"symbol": f"COIN{i}USDT", "quoteVolume": str(1000 + i)} for i in range(8)
+    ] + [
+        {"symbol": f"EQ{i}USDT", "quoteVolume": str(5000 + i)} for i in range(14)
+    ]
+    pool = select_symbol_pool(info, tickers)
+    coins = [item for item in pool if item["asset_class"] == "COIN"]
+    equities = [item for item in pool if item["asset_class"] == "EQUITY"]
+    assert len(coins) == 5
+    assert len(equities) == 10
+    assert [item["symbol"] for item in coins] == ["COIN7USDT", "COIN6USDT", "COIN5USDT", "COIN4USDT", "COIN3USDT"]
+    assert [item["symbol"] for item in equities][0] == "EQ13USDT"
+    assert [item["symbol"] for item in equities][-1] == "EQ4USDT"
+
+
+def test_classify_execution_score_bands_and_is_opportunity():
+    long_candles = _candles(40, 100.0, 0.2)
+    ready_strong = classify(
+        symbol="BTCUSDT", asset_class="COIN",
+        indicators=_indicators(110.0, 108.0, 105.0, atr=5.0), candles_1h=long_candles, equity=10_000.0,
+    )
+    ready_base = classify(
+        symbol="BTCUSDT", asset_class="COIN",
+        indicators={**_indicators(110.0, 108.0, 105.0, atr=5.0), "volume_ratio_1h": 0.8},
+        candles_1h=long_candles, equity=10_000.0,
+    )
+    assert ready_strong["category"] == CATEGORY_LONG_READY
+    assert ready_strong["is_opportunity"] is True
+    assert 70 <= ready_base["execution_score"] <= ready_strong["execution_score"] <= 100
+
+    wait_1h_pending = classify(
+        symbol="ETHUSDT", asset_class="COIN",
+        indicators={**_indicators(190.0, 192.0, 195.0, atr=5.0, rsi=42.0), "ema20_1h": 189.0, "ema50_1h": 191.0},
+        candles_1h=_candles(40, 200.0, -0.2),
+    )
+    wait_15m_pending = classify(
+        symbol="ETHUSDT", asset_class="COIN",
+        indicators={**_indicators(190.0, 192.0, 195.0, atr=5.0, rsi=42.0), "last_high_15m": 210.0},
+        candles_1h=_candles(40, 200.0, -0.2),
+    )
+    assert wait_1h_pending["category"] == CATEGORY_WAIT_SHORT
+    assert wait_15m_pending["category"] == CATEGORY_WAIT_SHORT
+    assert wait_1h_pending["is_opportunity"] is True and wait_15m_pending["is_opportunity"] is True
+    assert 40 <= wait_1h_pending["execution_score"] < wait_15m_pending["execution_score"] <= 69
+
+    watch = classify(
+        symbol="SOLUSDT", asset_class="COIN",
+        indicators={**_indicators(110.0, 108.0, 105.0, atr=20.0), "donchian20_1h": {"upper": 111.0, "lower": 80.0}},
+        candles_1h=_candles(40, 100.0, 0.01),
+    )
+    assert watch["category"] == CATEGORY_PULLBACK_WATCH
+    assert watch["is_opportunity"] is False
+    assert 20 <= watch["execution_score"] <= 39
+
+    held = classify(
+        symbol="BTCUSDT", asset_class="COIN",
+        indicators=_indicators(110.0, 108.0, 105.0), candles_1h=long_candles, held_side="long",
+    )
+    assert held["category"] == CATEGORY_HOLD and held["is_opportunity"] is False
+    assert 0 < held["execution_score"] < 20
+
+    neutral = _indicators(100.0, 100.0, 100.0)
+    neutral.update({"ema20_4h": 101.0, "ema50_4h": 100.0, "last_close_4h": 100.0})
+    excluded = classify(symbol="FLATUSDT", asset_class="COIN", indicators=neutral, candles_1h=_candles(40, 100.0, 0.0))
+    assert excluded["category"] == CATEGORY_EXCLUDED and excluded["is_opportunity"] is False
+    assert 0 < excluded["execution_score"] < 20
+
+    failed = classify(symbol="FAILUSDT", asset_class="COIN", indicators={}, candles_1h=[], api_error="Timeout")
+    assert failed["category"] == CATEGORY_EXCLUDED and failed["is_opportunity"] is False
+    assert failed["execution_score"] == 0
+
+
+def test_classify_data_reliability_issues_and_analysis_fields():
+    candles = _candles(40, 100.0, 0.2)
+    ok_res = classify(
+        symbol="BTCUSDT", asset_class="COIN",
+        indicators=_indicators(110.0, 108.0, 105.0, atr=5.0),
+        candles_1h=candles, funding_rate=0.0001,
+    )
+    assert ok_res["data_reliability"] == 100
+    assert ok_res["data_issues"] == []
+    analysis = ok_res["analysis"]
+    assert set(analysis.keys()) == {"technical", "funding", "sentiment"}
+    assert analysis["technical"]["bias_4h"] == "up"
+    assert analysis["technical"]["bias_1h"] == "up"
+    assert analysis["technical"]["rsi_1h"] == 60.0 and analysis["technical"]["rsi_4h"] == 60.0
+    assert analysis["technical"]["macd_hist_1h"] == 0.5 and analysis["technical"]["macd_hist_4h"] == 0.4
+    assert analysis["technical"]["volume_ratio_1h"] == 1.3
+    assert isinstance(analysis["technical"]["summary"], str) and len(analysis["technical"]["summary"]) > 5
+    assert analysis["funding"] == {"rate": 0.0001, "open_interest": None, "assessment": "正常"}
+    assert -100 <= analysis["sentiment"]["score"] <= 100
+    assert analysis["sentiment"]["label"] in ("偏多", "过热", "中性", "偏空", "极度偏空")
+    assert "非新闻" in analysis["sentiment"]["summary"]
+    assert all(word in analysis["sentiment"]["summary"] for word in ("强弱指标", "布林位置", "量比", "资金费率"))
+
+    suspect_jump = classify(
+        symbol="BTCUSDT", asset_class="COIN",
+        indicators={**_indicators(110.0, 108.0, 105.0), "jump_suspect_4h": True},
+        candles_1h=candles, funding_rate=0.0008,
+    )
+    assert suspect_jump["data_quality"] == "suspect"
+    assert 0 < suspect_jump["data_reliability"] <= 55
+    assert any("跳变" in issue for issue in suspect_jump["data_issues"])
+    assert suspect_jump["analysis"]["funding"]["assessment"] == "偏热"
+
+    suspect_funding = classify(
+        symbol="BTCUSDT", asset_class="COIN",
+        indicators=_indicators(110.0, 108.0, 105.0),
+        candles_1h=candles, funding_rate=0.005,
+    )
+    assert suspect_funding["data_reliability"] <= 55
+    assert any("资金费率" in issue for issue in suspect_funding["data_issues"])
+    assert suspect_funding["analysis"]["funding"]["assessment"] == "极端"
+
+    missing_res = classify(symbol="NONEUSDT", asset_class="COIN", indicators={}, candles_1h=[])
+    assert missing_res["data_reliability"] == 0
+    assert missing_res["data_issues"]
+    assert missing_res["analysis"]["funding"]["assessment"] == "缺失"
+
+
+def test_serialize_signal_handles_legacy_records_without_crashing():
+    from app.models.domain import OpportunitySignal
+    from app.services.opportunity_scan.service import serialize_signal
+
+    legacy_ready = OpportunitySignal(
+        id=1, scan_id=1, symbol="BTCUSDT", asset_class="COIN", category="long_ready", direction="long",
+        price=100.0, trigger_price=100.0, stop_price=95.0, target1=110.0, rr=2.0, confidence=0.82,
+        system_json=json.dumps({"price": 100.0, "data_quality": "ok", "reasons": ["旧格式记录"]}),
+        ai_status="disabled",
+    )
+    s_ready = serialize_signal(legacy_ready)
+    assert s_ready["isOpportunity"] is True
+    assert s_ready["executionScore"] >= 70
+    assert s_ready["dataReliability"] == 100
+    assert s_ready["dataIssues"] == []
+    assert s_ready["analysis"]["technical"]["bias_4h"] == "up"
+
+    legacy_suspect = OpportunitySignal(
+        id=2, scan_id=1, symbol="DOGEUSDT", asset_class="COIN", category="pullback_watch", direction="long",
+        confidence=0.25,
+        system_json=json.dumps({"data_quality": "suspect", "reasons": ["4小时历史价格存在异常跳变"]}),
+        ai_status="disabled",
+    )
+    s_suspect = serialize_signal(legacy_suspect)
+    assert s_suspect["isOpportunity"] is False
+    assert 20 <= s_suspect["executionScore"] <= 39
+    assert s_suspect["dataReliability"] <= 55
+    assert s_suspect["dataIssues"]
+
+    legacy_broken = OpportunitySignal(
+        id=3, scan_id=1, symbol="BADUSDT", asset_class="COIN", category="excluded", direction="neutral",
+        system_json="{not-json", ai_status="disabled",
+    )
+    s_broken = serialize_signal(legacy_broken)
+    assert s_broken["isOpportunity"] is False
+    assert 0 <= s_broken["executionScore"] < 20
+    assert s_broken["dataReliability"] == 100
+    assert "technical" in s_broken["analysis"]
+
+    legacy_error = OpportunitySignal(
+        id=4, scan_id=1, symbol="ERRUSDT", asset_class="COIN", category="excluded", direction="neutral",
+        system_json=json.dumps({"data_quality": "error"}), ai_status="disabled",
+    )
+    s_err = serialize_signal(legacy_error)
+    assert s_err["executionScore"] == 0
+    assert s_err["dataReliability"] == 0
+    assert s_err["dataIssues"]
+
+
+@pytest.mark.asyncio
+async def test_data_checks_penalties_and_error_path_in_run_scan(async_client):
+    from app.core.database import get_session_factory
+    from app.services.opportunity_scan import service
+
+    now = datetime(2026, 12, 1, 10, 2, tzinfo=timezone.utc)
+    now_ms = int(now.timestamp() * 1000)
+
+    class _MixedMarket:
+        async def exchange_info(self):
+            return [
+                {"symbol": "BTCUSDT", "quoteAsset": "USDT", "contractType": "PERPETUAL", "status": "TRADING"},
+                {"symbol": "ETHUSDT", "quoteAsset": "USDT", "contractType": "PERPETUAL", "status": "TRADING"},
+                {"symbol": "FAILUSDT", "quoteAsset": "USDT", "contractType": "PERPETUAL", "status": "TRADING"},
+            ]
+
+        async def tickers_24h(self):
+            return [
+                {"symbol": "BTCUSDT", "quoteVolume": "9000000"},
+                {"symbol": "ETHUSDT", "quoteVolume": "8000000"},
+                {"symbol": "FAILUSDT", "quoteVolume": "7000000"},
+            ]
+
+        async def klines(self, symbol, interval, limit):
+            if symbol == "FAILUSDT":
+                raise RuntimeError("boom-timeout")
+            interval_ms = {"15m": 900_000, "1h": 3600_000, "4h": 14_400_000, "1d": 86_400_000}[interval]
+            if symbol == "ETHUSDT" and interval == "1h":
+                # 数量不足 (<60) 且过旧 (3 小时前收线)
+                return _candles(30, 100.0, 0.2, end_ms=now_ms - 3 * 3600_000, interval_ms=interval_ms)
+            return _candles(limit, 100.0, 0.2, end_ms=now_ms, interval_ms=interval_ms)
+
+        async def funding_rate(self, symbol):
+            return None if symbol == "BTCUSDT" else 0.0001
+
+        async def open_interest(self, symbol):
+            return None if symbol == "BTCUSDT" else 555.0
+
+    async with get_session_factory()() as db:
+        scan = await service.run_scan(db, trigger="manual", market=_MixedMarket(), now=now)
+        latest = await service.get_latest_scan(db)
+        assert scan.status == "partial"
+        by_symbol = {row["symbol"]: row for row in latest["signals"]}
+        btc = by_symbol["BTCUSDT"]
+        eth = by_symbol["ETHUSDT"]
+        fail = by_symbol["FAILUSDT"]
+
+        # 资金或持仓量缺失 -> 小幅下调
+        assert 85 <= btc["dataReliability"] < 100
+        assert any("资金费率" in item for item in btc["dataIssues"])
+        assert any("持仓量" in item for item in btc["dataIssues"])
+        assert btc["system"]["data_checks"]["funding_fetched"] is False
+        assert btc["system"]["data_checks"]["open_interest_fetched"] is False
+
+        # 1小时数量不足与过旧 -> 明显下调
+        assert eth["dataReliability"] < btc["dataReliability"]
+        assert eth["dataReliability"] <= 55
+        assert any("数量不足" in item for item in eth["dataIssues"])
+        assert any("过旧" in item for item in eth["dataIssues"])
+        assert eth["analysis"]["funding"]["open_interest"] == pytest.approx(555.0)
+
+        # 错误路径
+        assert fail["dataReliability"] == 0
+        assert fail["executionScore"] == 0
+        assert fail["dataIssues"]
+        assert latest["summary"]["dataIssues"] == 3
+        assert latest["summary"]["pool"] == {"coin": 5, "equity": 10}
+
+
+@pytest.mark.asyncio
+async def test_ai_candidate_selection_and_prompt_fields(async_client, monkeypatch):
+    from app.core.database import get_session_factory
+    from app.services.opportunity_scan import ai, service
+
+    now = datetime(2026, 12, 1, 10, 2, tzinfo=timezone.utc)
+    now_ms = int(now.timestamp() * 1000)
+
+    class _CandidateMarket:
+        async def exchange_info(self):
+            return [
+                {"symbol": s, "quoteAsset": "USDT", "contractType": "PERPETUAL", "status": "TRADING"}
+                for s in ("READYUSDT", "WAIT1USDT", "WAIT2USDT", "FLATUSDT")
+            ]
+
+        async def tickers_24h(self):
+            return [{"symbol": s, "quoteVolume": "9000000"} for s in ("READYUSDT", "WAIT1USDT", "WAIT2USDT", "FLATUSDT")]
+
+        async def klines(self, symbol, interval, limit):
+            interval_ms = {"15m": 900_000, "1h": 3600_000, "4h": 14_400_000, "1d": 86_400_000}[interval]
+            return _candles(limit, 100.0, 0.2, end_ms=now_ms, interval_ms=interval_ms)
+
+        async def funding_rate(self, symbol):
+            return 0.0001
+
+        async def open_interest(self, symbol):
+            return 1000.0
+
+    # Inject deterministic indicators per symbol so we cover ready + two wait + one excluded.
+    def fake_compute(c4, c1, c15=None):
+        return {"tag_price": c1[-1]["c"]}
+
+    preset = {
+        "READYUSDT": {**_indicators(110.0, 108.0, 105.0, atr=5.0), "volume_ratio_1h": 1.6},
+        "WAIT1USDT": {**_indicators(110.0, 108.0, 105.0, atr=5.0), "last_low_15m": 90.0, "volume_ratio_1h": 1.3},
+        "WAIT2USDT": {**_indicators(110.0, 108.0, 105.0, atr=5.0), "ema20_1h": 111.0, "ema50_1h": 112.0, "volume_ratio_1h": 0.7},
+        "FLATUSDT": {**_indicators(100.0, 100.0, 100.0), "ema20_4h": 101.0, "ema50_4h": 100.0, "last_close_4h": 100.0},
+    }
+    calls: dict = {}
+
+    async def fake_collect(client, symbol, *, include_15m=True):
+        return {
+            "15m": _candles(60, 96.0, 0.1, end_ms=now_ms, interval_ms=900_000),
+            "1h": _candles(60, 96.0, 0.2, end_ms=now_ms, interval_ms=3600_000),
+            "4h": _candles(60, 96.0, 0.2, end_ms=now_ms, interval_ms=14_400_000),
+            "1d": _candles(60, 96.0, 0.2, end_ms=now_ms, interval_ms=86_400_000),
+            "funding": 0.0001,
+            "open_interest": 1000.0,
+            "_symbol": symbol,
+        }
+
+    def fake_classify(*, symbol, asset_class, indicators, candles_1h, equity=0.0, held_side=None, funding_rate=None, api_error=None, data_error=None, risk_pct=1.0):
+        return classify(
+            symbol=symbol, asset_class=asset_class, indicators=preset[symbol],
+            candles_1h=candles_1h, equity=equity, held_side=held_side, funding_rate=funding_rate,
+            api_error=api_error, data_error=data_error, risk_pct=risk_pct,
+        )
+
+    async def fake_request_ai(*, base_url, model, api_key, signals, experience_rules, timeout_sec):
+        calls["signals"] = signals
+        calls["prompt"] = build_prompt(signals, experience_rules)
+        # Return one valid judgement and one tampered stop_price to ensure validation rejects altered numbers.
+        raw_payload = {
+            "items": [
+                {"symbol": signals[0]["symbol"], "direction": "long", "confidence": 0.88,
+                 "reasons": ["趋势结构完整"], "invalidations": [], "risk_notes": []},
+                {"symbol": signals[1]["symbol"], "direction": "long", "confidence": 0.7,
+                 "reasons": ["尝试篡改止损"], "invalidations": [], "risk_notes": [],
+                 "stop_price": (signals[1]["stop_price"] or 0.0) - 5.0},
+            ]
+        }
+        return ai.validate_ai_response(raw_payload, signals)
+
+    monkeypatch.setattr(service, "collect_market_context", fake_collect)
+    monkeypatch.setattr(service, "compute_indicators", fake_compute)
+    monkeypatch.setattr(service, "classify", fake_classify)
+    monkeypatch.setattr(ai, "request_ai", fake_request_ai)
+
+    async with get_session_factory()() as db:
+        await service.save_ai_settings(db, {
+            "enabled": True, "base_url": "https://ai.example.com/v1", "model": "test-model", "max_symbols": 2,
+        })
+        await db.commit()
+        await service.run_scan(db, trigger="manual", market=_CandidateMarket(), now=now)
+        latest = await service.get_latest_scan(db)
+
+    sent = calls["signals"]
+    assert [item["symbol"] for item in sent] == ["READYUSDT", "WAIT1USDT"]
+    assert sent[0]["execution_score"] >= sent[1]["execution_score"]
+    for field in ("execution_score", "data_reliability", "data_issues", "analysis"):
+        assert field in calls["prompt"]
+
+    by_symbol = {row["symbol"]: row for row in latest["signals"]}
+    assert latest["summary"]["opportunities"] == 3
+    assert by_symbol["READYUSDT"]["aiStatus"] == "ok"
+    assert by_symbol["WAIT1USDT"]["aiStatus"] == "rejected"
+    assert by_symbol["WAIT2USDT"]["aiStatus"] == "not_reviewed"
+    assert by_symbol["FLATUSDT"]["aiStatus"] == "disabled"

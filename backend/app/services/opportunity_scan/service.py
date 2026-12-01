@@ -20,11 +20,14 @@ from app.models.domain import (
 from app.services.engine.equity import account_equity_display
 from app.services.notifier.service import NotificationService
 from app.services.opportunity_scan import ai
-from app.services.opportunity_scan.market import BinanceMarketClient, collect_market_context, select_symbol_pool
+from app.services.opportunity_scan.market import (
+    BinanceMarketClient, COIN_POOL_SIZE, EQUITY_POOL_SIZE, collect_market_context, select_symbol_pool,
+)
 from app.services.opportunity_scan.outcomes import HORIZONS, derive_experience_rules, evaluate_signal
 from app.services.opportunity_scan.rules import (
-    CATEGORY_EXCLUDED, READY_CATEGORIES, classify, compute_indicators, group_ready_signals,
-    summarize_category_counts,
+    CATEGORY_EXCLUDED, CATEGORY_HOLD, CATEGORY_PULLBACK_WATCH, CATEGORY_REBOUND_WATCH,
+    CATEGORY_WAIT_LONG, CATEGORY_WAIT_SHORT, OPPORTUNITY_CATEGORIES, READY_CATEGORIES,
+    classify, compute_indicators, funding_assessment, group_ready_signals, summarize_category_counts,
 )
 from app.services.proxy.manager import ProxyManager
 
@@ -207,23 +210,176 @@ def _signal_row(signal: Dict[str, Any], scan_id: int) -> OpportunitySignal:
     )
 
 
+def _last_candle_age_minutes(candles: List[Dict[str, Any]], scan_ms: int, interval_ms: int = 3600_000) -> Optional[float]:
+    if not candles:
+        return None
+    last = candles[-1]
+    close_ms = _number(last.get("ct"))
+    if close_ms is None:
+        open_ms = _number(last.get("ot"))
+        if open_ms is None:
+            return None
+        close_ms = open_ms + interval_ms
+    return round(max(0.0, (scan_ms - close_ms) / 60_000.0), 1)
+
+
+def _apply_data_checks(result: Dict[str, Any], data: Dict[str, Any], scan_ms: int) -> None:
+    c15 = data.get("15m") or []
+    c1 = data.get("1h") or []
+    c4 = data.get("4h") or []
+    c1d = data.get("1d") or []
+    age_1h = _last_candle_age_minutes(c1, scan_ms)
+    funding_ok = data.get("funding") is not None
+    oi_ok = data.get("open_interest") is not None
+    result["data_checks"] = {
+        "counts": {"15m": len(c15), "1h": len(c1), "4h": len(c4), "1d": len(c1d)},
+        "last_1h_age_minutes": age_1h,
+        "funding_fetched": funding_ok,
+        "open_interest_fetched": oi_ok,
+    }
+    if result.get("data_quality") == "error":
+        result["data_reliability"] = 0
+        return
+
+    reliability = int(result.get("data_reliability") if result.get("data_reliability") is not None else 100)
+    issues = list(result.get("data_issues") or [])
+    if len(c1) < 60:
+        issues.append(f"1小时已收线数量不足（{len(c1)} 根，建议不少于 60 根）")
+        reliability -= 30
+    if age_1h is None:
+        issues.append("1小时已收线时间缺失")
+        reliability -= 25
+    elif age_1h > 90:
+        issues.append(f"1小时最新收线已过旧（距扫描约 {age_1h:.0f} 分钟）")
+        reliability -= 30 if age_1h > 180 else 25
+    if len(c4) < 50:
+        issues.append(f"4小时已收线数量不足（{len(c4)} 根）")
+        reliability -= 20
+    if len(c15) < 20:
+        issues.append(f"15分钟已收线数量不足（{len(c15)} 根）")
+        reliability -= 10
+    if not funding_ok:
+        issues.append("未取得资金费率")
+        reliability -= 5
+    if not oi_ok:
+        issues.append("未取得持仓量")
+        reliability -= 5
+    result["data_issues"] = list(dict.fromkeys(issues))
+    result["data_reliability"] = max(1, min(100, reliability))
+
+
+def _default_execution_score(category: str, confidence: Optional[float], quality: str) -> int:
+    if quality == "error":
+        return 0
+    if category in READY_CATEGORIES:
+        conf = max(0.0, min(1.0, confidence if confidence is not None else 0.7))
+        return int(max(70, min(100, round(70 + (conf - 0.5) * 60))))
+    if category in (CATEGORY_WAIT_LONG, CATEGORY_WAIT_SHORT):
+        conf = max(0.0, min(1.0, confidence if confidence is not None else 0.45))
+        return int(max(40, min(69, round(40 + conf * 40))))
+    if category in (CATEGORY_PULLBACK_WATCH, CATEGORY_REBOUND_WATCH):
+        conf = max(0.0, min(1.0, confidence if confidence is not None else 0.3))
+        return int(max(20, min(39, round(20 + conf * 35))))
+    if category == CATEGORY_HOLD:
+        return 15 if quality == "ok" else 10
+    return 5 if quality == "suspect" else 10
+
+
+def _default_data_reliability(quality: str) -> int:
+    if quality == "error":
+        return 0
+    if quality == "suspect":
+        return 50
+    return 100
+
+
+def _default_data_issues(quality: str, reasons: List[str]) -> List[str]:
+    if quality == "error":
+        return list(reasons) if reasons else ["历史记录数据失败"]
+    if quality == "suspect":
+        return [r for r in reasons if any(w in r for w in ("跳变", "资金费率", "失真", "异常"))] or ["历史记录数据存在异常"]
+    return []
+
+
+def _normalize_analysis(raw_analysis: Any, system: Dict[str, Any], direction: str) -> Dict[str, Any]:
+    bias_default = "up" if direction == "long" else "down" if direction == "short" else "neutral"
+    rate = _number(system.get("funding_rate"))
+    oi = _number(system.get("open_interest"))
+    default = {
+        "technical": {
+            "bias_4h": bias_default,
+            "bias_1h": "neutral",
+            "rsi_1h": None,
+            "rsi_4h": None,
+            "macd_hist_1h": None,
+            "macd_hist_4h": None,
+            "volume_ratio_1h": None,
+            "summary": "历史记录缺少完整技术分析明细。",
+        },
+        "funding": {
+            "rate": rate,
+            "open_interest": oi,
+            "assessment": funding_assessment(rate),
+        },
+        "sentiment": {
+            "score": 0,
+            "label": "中性",
+            "summary": "历史记录缺少指标合成情绪明细。",
+        },
+    }
+    if not isinstance(raw_analysis, dict):
+        return default
+    return {
+        "technical": {**default["technical"], **(raw_analysis["technical"] if isinstance(raw_analysis.get("technical"), dict) else {})},
+        "funding": {**default["funding"], **(raw_analysis["funding"] if isinstance(raw_analysis.get("funding"), dict) else {})},
+        "sentiment": {**default["sentiment"], **(raw_analysis["sentiment"] if isinstance(raw_analysis.get("sentiment"), dict) else {})},
+    }
+
+
 def serialize_signal(row: OpportunitySignal) -> Dict[str, Any]:
-    system = _json(row.system_json, {}) or {}
+    raw_system = _json(row.system_json, {})
+    system = raw_system if isinstance(raw_system, dict) else {}
     ai_value = _json(row.ai_json, None)
     price = row.price if row.price is not None else system.get("price")
     quality = system.get("data_quality") or "ok"
     reasons = list(system.get("reasons") or [])
     if price is None and quality == "error" and not any("数据拉取失败" in reason for reason in reasons):
         reasons.append("数据拉取失败，未能取得现价")
+    category = row.category or system.get("category") or CATEGORY_EXCLUDED
+    direction = row.direction or system.get("direction") or "neutral"
+    confidence = row.confidence if row.confidence is not None else _number(system.get("confidence"))
+    raw_exec_score = _number(system.get("execution_score"))
+    execution_score = (
+        int(max(0, min(100, round(raw_exec_score))))
+        if raw_exec_score is not None
+        else _default_execution_score(category, confidence, quality)
+    )
+    raw_reliability = _number(system.get("data_reliability"))
+    data_reliability = (
+        int(max(0, min(100, round(raw_reliability))))
+        if raw_reliability is not None
+        else _default_data_reliability(quality)
+    )
+    raw_issues = system.get("data_issues")
+    data_issues = (
+        [str(item) for item in raw_issues if item is not None]
+        if isinstance(raw_issues, list)
+        else _default_data_issues(quality, reasons)
+    )
+    raw_is_opp = system.get("is_opportunity")
+    is_opportunity = raw_is_opp if isinstance(raw_is_opp, bool) else (category in OPPORTUNITY_CATEGORIES)
+    analysis = _normalize_analysis(system.get("analysis"), system, direction)
     return {
-        "id": row.id, "symbol": row.symbol, "assetClass": row.asset_class, "category": row.category,
-        "direction": row.direction, "price": price, "triggerPrice": row.trigger_price,
+        "id": row.id, "symbol": row.symbol, "assetClass": row.asset_class, "category": category,
+        "direction": direction, "price": price, "triggerPrice": row.trigger_price,
         "stopPrice": row.stop_price, "target1": row.target1, "target2": row.target2, "rr": row.rr,
         "suggestedNotional": row.suggested_notional, "worstLoss": row.worst_loss,
-        "confidence": row.confidence, "correlationHint": row.correlation_hint,
+        "confidence": confidence, "correlationHint": row.correlation_hint,
         "system": system, "ai": ai_value, "aiStatus": row.ai_status,
         "reasons": reasons, "invalidations": system.get("invalidations") or [],
         "riskNotes": system.get("risk_notes") or [], "dataQuality": quality,
+        "executionScore": execution_score, "dataReliability": data_reliability,
+        "dataIssues": data_issues, "analysis": analysis, "isOpportunity": is_opportunity,
     }
 
 
@@ -260,11 +416,17 @@ async def run_scan(
             except Exception as exc:
                 scan.status = "failed"
                 scan.error = f"Market data unavailable: {type(exc).__name__}"
-                scan.summary_json = json.dumps({"counts": summarize_category_counts([]), "equity": account["equity"]}, ensure_ascii=False)
+                scan.summary_json = json.dumps({
+                    "counts": summarize_category_counts([]), "total": 0, "ready": 0, "opportunities": 0,
+                    "equity": account["equity"], "suspect": 0, "errors": 0, "dataIssues": 0,
+                    "pool": {"coin": COIN_POOL_SIZE, "equity": EQUITY_POOL_SIZE},
+                }, ensure_ascii=False)
                 await db.commit()
                 return scan
             pool = select_symbol_pool(info, tickers)
             semaphore = asyncio.Semaphore(4)
+            scan_dt = created.replace(tzinfo=timezone.utc) if created.tzinfo is None else created
+            scan_ms = int(scan_dt.timestamp() * 1000)
 
             async def one(entry: Dict[str, Any]) -> Dict[str, Any]:
                 symbol = entry["symbol"]
@@ -280,8 +442,13 @@ async def run_scan(
                             candles_1h=data["1h"], equity=account["equity"],
                             held_side=held["sides"][0] if held else None, funding_rate=data.get("funding"),
                         )
+                        oi_value = _round(data.get("open_interest"), 4)
                         result["funding_rate"] = data.get("funding")
-                        result["open_interest"] = data.get("open_interest")
+                        result["open_interest"] = oi_value
+                        analysis = result.get("analysis")
+                        if isinstance(analysis, dict) and isinstance(analysis.get("funding"), dict):
+                            analysis["funding"]["open_interest"] = oi_value
+                        _apply_data_checks(result, data, scan_ms)
                         result["account_context"] = held
                         result["open_orders"] = pending_orders
                         if pending_orders:
@@ -296,6 +463,12 @@ async def run_scan(
                         )
                         result["funding_rate"] = None
                         result["open_interest"] = None
+                        result["data_checks"] = {
+                            "counts": {"15m": 0, "1h": 0, "4h": 0, "1d": 0},
+                            "last_1h_age_minutes": None,
+                            "funding_fetched": False,
+                            "open_interest_fetched": False,
+                        }
                 result["ai_status"] = "disabled"
                 return result
 
@@ -304,10 +477,17 @@ async def run_scan(
             ai_row = await get_ai_settings(db)
             ai_status = "disabled"
             ai_map: Dict[str, Dict[str, Any]] = {}
+            reviewed_symbols: set[str] = set()
+            skipped_symbols: set[str] = set()
             if ai_row.enabled:
-                candidates = [r for r in results if r["category"] in READY_CATEGORIES]
-                candidates.sort(key=lambda item: item.get("confidence") or 0.0, reverse=True)
-                candidates = candidates[:ai_row.max_symbols]
+                all_candidates = [r for r in results if r.get("is_opportunity")]
+                all_candidates.sort(
+                    key=lambda item: (item.get("execution_score") or 0, item.get("confidence") or 0.0),
+                    reverse=True,
+                )
+                candidates = all_candidates[:ai_row.max_symbols]
+                reviewed_symbols = {str(r["symbol"]).upper() for r in candidates}
+                skipped_symbols = {str(r["symbol"]).upper() for r in all_candidates[ai_row.max_symbols:]}
                 if candidates and not (ai_row.base_url and ai_row.model):
                     ai_status = "unavailable"
                 elif candidates:
@@ -327,16 +507,19 @@ async def run_scan(
                 else:
                     ai_status = "no_candidates"
             for result in results:
-                judgement = ai_map.get(result["symbol"].upper())
+                symbol_key = str(result["symbol"]).upper()
+                judgement = ai_map.get(symbol_key)
                 if judgement:
                     result["ai_status"] = "ok"
                     result["ai"] = judgement
-                elif ai_status == "unavailable":
-                    result["ai_status"] = "unavailable"
-                elif ai_row.enabled and result["category"] in READY_CATEGORIES:
-                    result["ai_status"] = "rejected"
-                else:
+                elif not ai_row.enabled:
                     result["ai_status"] = "disabled"
+                elif symbol_key in skipped_symbols:
+                    result["ai_status"] = "not_reviewed"
+                elif symbol_key in reviewed_symbols:
+                    result["ai_status"] = "unavailable" if ai_status == "unavailable" else "rejected"
+                else:
+                    result["ai_status"] = "unavailable" if ai_status == "unavailable" else "disabled"
             for result in results:
                 row = _signal_row(result, scan.id)
                 judgement = result.get("ai")
@@ -345,11 +528,15 @@ async def run_scan(
                 db.add(row)
             counts = summarize_category_counts(results)
             ready = [r for r in results if r["category"] in READY_CATEGORIES]
+            opportunities = [r for r in results if r.get("is_opportunity")]
             summary = {
                 "counts": counts, "total": len(results), "ready": len(ready),
+                "opportunities": len(opportunities),
                 "equity": round(account["equity"], 2), "aiStatus": ai_status,
                 "suspect": sum(1 for r in results if r.get("data_quality") == "suspect"),
                 "errors": sum(1 for r in results if r.get("data_quality") == "error"),
+                "dataIssues": sum(1 for r in results if (r.get("data_reliability") if r.get("data_reliability") is not None else 100) < 100),
+                "pool": {"coin": COIN_POOL_SIZE, "equity": EQUITY_POOL_SIZE},
             }
             scan.summary_json = json.dumps(summary, ensure_ascii=False)
             scan.status = "ok" if not summary["errors"] else "partial"
