@@ -123,7 +123,8 @@ async def test_unsupported_diagnostics_do_not_authorize_ambiguous_trading(workfl
             [second, first], [], snapshot, [workflow.proxy])
     records = (await workflow.db.scalars(select(ExecutionRecord))).all()
     assert len(records) == 2 and all(row.status == "SKIPPED_UNSUPPORTED" for row in records)
-    assert len((await workflow.db.scalars(select(NotificationOutbox))).all()) == 2
+    # 同一绑定/品种/方向/状态 24 小时内只推一次风控通知，两条 SKIPPED_UNSUPPORTED 合并为 1 条。
+    assert len((await workflow.db.scalars(select(NotificationOutbox))).all()) == 1
     deliveries = (await workflow.db.scalars(select(BindingDelivery))).all()
     assert len(deliveries) == 2 and all(row.state == "APPLIED" for row in deliveries)
     state = await workflow.db.get(BindingPositionProgress, (workflow.binding.id, "BTCUSDT", "LONG"))
@@ -146,7 +147,7 @@ async def test_unsupported_diagnostics_do_not_authorize_ambiguous_trading(workfl
         assert state.review_reason == reason and state.source_time_ms == 0
         records = (await restarted.scalars(select(ExecutionRecord))).all()
         assert len(records) == 3 and sum(row.status == "BLOCKED_SOURCE_ORDERING" for row in records) == 1
-        assert len((await restarted.scalars(select(NotificationOutbox))).all()) == 3
+        assert len((await restarted.scalars(select(NotificationOutbox))).all()) == 2
         assert not (await restarted.scalars(select(OrderIntent))).all()
         assert not (await restarted.scalars(select(PositionAllocation))).all()
     workflow.adapter.place_order.assert_not_awaited()

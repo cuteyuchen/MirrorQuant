@@ -13,7 +13,7 @@ from app.core import database
 from app.core.config import get_settings
 from app.core.database import get_session_factory
 from app.core.security import CredentialVault
-from app.models.domain import CopyBinding, ExecutionRecord, LeadSource, NotificationOutbox, SystemConfig, TradingAccount
+from app.models.domain import BindingDelivery, CopyBinding, ExecutionRecord, LeadSource, NotificationOutbox, SystemConfig, TradingAccount
 from app.services.engine.router import CopyRouter
 from app.services.notifier.outbox import NotificationOutboxDrainer, enqueue_notification
 from app.services.notifier.service import NotificationService
@@ -436,4 +436,180 @@ async def test_expired_execution_notification_updates_receipt(monkeypatch):
     async with get_session_factory()() as db:
         assert (await db.get(NotificationOutbox, row_id)).status == "failed"
         assert (await db.get(ExecutionRecord, execution_id)).notification_state == "failed"
+    dispatch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disable_binding,disable_account", [(True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("status", [
+    "BLOCKED_SOURCE_ORDERING",
+    "BLOCKED_SPREAD",
+    "SKIPPED_BELOW_MIN",
+    "EXECUTED",
+    "PARTIAL",
+])
+async def test_disabled_binding_or_account_never_enqueues_notifications(
+    monkeypatch, disable_binding, disable_account, status,
+):
+    dispatch = AsyncMock()
+    monkeypatch.setattr(NotificationService, "dispatch", dispatch)
+    async with get_session_factory()() as db:
+        router, binding, lead, account = await record_execution(db)
+        binding.is_enabled = not disable_binding
+        account.is_enabled = not disable_account
+        await db.commit()
+        is_fill = status in ("EXECUTED", "PARTIAL")
+        rec = await router._record_execution(
+            db, binding, lead, account,
+            "BTCUSDT", "BTC-USDT-SWAP", "BUY", "LONG",
+            "OPEN_LONG" if is_fill else "RECONCILE_SOURCE", status,
+            1, 100, 100,
+            my_qty=1 if is_fill else 0, my_price=100, my_notional=100 if is_fill else 0,
+            order_id="synthetic-order" if is_fill else None,
+            details=f"disabled-{status}",
+            notify_cfg={
+                "webhook_enabled": True,
+                "dingtalk_enabled": True,
+                "notify_on_execution": True,
+                "notify_on_risk_block": True,
+            },
+        )
+        assert (await db.scalars(select(NotificationOutbox))).all() == []
+        assert rec.status == status
+        assert rec.notification_state != "pending"
+        assert rec.notification_state == "not_required"
+    dispatch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_enabled_binding_consecutive_same_symbol_guard_outcomes_coalesce_to_one_notification(monkeypatch):
+    dispatch = AsyncMock()
+    monkeypatch.setattr(NotificationService, "dispatch", dispatch)
+    async with get_session_factory()() as db:
+        router, binding, lead, account = await record_execution(db)
+        first = await router._record_execution(
+            db, binding, lead, account,
+            "BTCUSDT", "BTCUSDT", "BUY", "LONG", "RECONCILE_SOURCE", "BLOCKED_SOURCE_ORDERING",
+            1, 100, 100, my_qty=0.5, my_price=100,
+            details="Source ordering conflict 1",
+            notify_cfg={"webhook_enabled": True, "notify_on_risk_block": True},
+        )
+        second = await router._record_execution(
+            db, binding, lead, account,
+            "BTCUSDT", "BTCUSDT", "BUY", "LONG", "RECONCILE_SOURCE", "BLOCKED_SOURCE_ORDERING",
+            1, 100, 100, my_qty=0.5, my_price=100,
+            details="Source ordering conflict 2",
+            notify_cfg={"webhook_enabled": True, "notify_on_risk_block": True},
+        )
+        rows = list((await db.scalars(select(NotificationOutbox))).all())
+        records = list((await db.scalars(select(ExecutionRecord).order_by(ExecutionRecord.id))).all())
+        assert len(records) == 2
+        assert len(rows) == 1
+        assert first.notification_state == "pending"
+        assert second.notification_state == "not_required"
+    dispatch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_enabled_binding_guard_dedup_covers_distinct_deliveries_with_nonzero_qty(monkeypatch):
+    dispatch = AsyncMock()
+    monkeypatch.setattr(NotificationService, "dispatch", dispatch)
+    async with get_session_factory()() as db:
+        router, binding, lead, account = await record_execution(db)
+        d1 = BindingDelivery(
+            binding_id=binding.id, source_event_id="evt-order-1", source_sequence=1,
+            payload_json=json.dumps({"symbol": "BTCUSDT", "side": "BUY", "positionSide": "LONG", "qty": "1", "avgPrice": "100"}),
+            state="PENDING",
+        )
+        d2 = BindingDelivery(
+            binding_id=binding.id, source_event_id="evt-order-2", source_sequence=2,
+            payload_json=json.dumps({"symbol": "BTCUSDT", "side": "BUY", "positionSide": "LONG", "qty": "1", "avgPrice": "100"}),
+            state="PENDING",
+        )
+        d3 = BindingDelivery(
+            binding_id=binding.id, source_event_id="evt-order-3", source_sequence=3,
+            payload_json=json.dumps({"symbol": "ETHUSDT", "side": "BUY", "positionSide": "LONG", "qty": "1", "avgPrice": "200"}),
+            state="PENDING",
+        )
+        db.add_all([d1, d2, d3])
+        await db.flush()
+
+        db.info["delivery"] = d1
+        first = await router._record_execution(
+            db, binding, lead, account,
+            "BTCUSDT", "BTCUSDT", "BUY", "LONG", "RECONCILE_SOURCE", "BLOCKED_SOURCE_ORDERING",
+            1, 100, 100, my_qty=0.25, my_price=100,
+            details="ordering review 1", notify_cfg={"webhook_enabled": True}, complete_delivery=False,
+        )
+        # Same delivery with a different guard status still hits per-delivery dedup even when my_qty != 0.
+        same_delivery_other_guard = await router._record_execution(
+            db, binding, lead, account,
+            "BTCUSDT", "BTCUSDT", "BUY", "LONG", "RECONCILE_SOURCE", "BLOCKED_SPREAD",
+            1, 100, 100, my_qty=0.25, my_price=100,
+            details="spread guard on same delivery", notify_cfg={"webhook_enabled": True}, complete_delivery=False,
+        )
+        # Different delivery for the same symbol/side/status within 24h hits 24h guard dedup.
+        db.info["delivery"] = d2
+        second_delivery = await router._record_execution(
+            db, binding, lead, account,
+            "BTCUSDT", "BTCUSDT", "BUY", "LONG", "RECONCILE_SOURCE", "BLOCKED_SOURCE_ORDERING",
+            1, 100, 100, my_qty=0.25, my_price=100,
+            details="ordering review 2", notify_cfg={"webhook_enabled": True}, complete_delivery=False,
+        )
+        # Different symbol still emits a new guard notification.
+        db.info["delivery"] = d3
+        other_symbol = await router._record_execution(
+            db, binding, lead, account,
+            "ETHUSDT", "ETHUSDT", "BUY", "LONG", "RECONCILE_SOURCE", "BLOCKED_SOURCE_ORDERING",
+            1, 200, 200, my_qty=0.25, my_price=200,
+            details="ordering review eth", notify_cfg={"webhook_enabled": True}, complete_delivery=False,
+        )
+        db.info.pop("delivery", None)
+
+        rows = list((await db.scalars(select(NotificationOutbox).order_by(NotificationOutbox.id))).all())
+        assert len(rows) == 2
+        assert first.notification_state == "pending"
+        assert same_delivery_other_guard.notification_state == "not_required"
+        assert second_delivery.notification_state == "not_required"
+        assert other_symbol.notification_state == "pending"
+    dispatch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_enabled_binding_guard_notifies_again_after_24h_or_if_previous_was_disabled(monkeypatch):
+    dispatch = AsyncMock()
+    monkeypatch.setattr(NotificationService, "dispatch", dispatch)
+    async with get_session_factory()() as db:
+        router, binding, lead, account = await record_execution(db)
+        binding.is_enabled = False
+        await db.commit()
+        disabled_rec = await router._record_execution(
+            db, binding, lead, account,
+            "BTCUSDT", "BTCUSDT", "BUY", "LONG", "RECONCILE_SOURCE", "BLOCKED_SOURCE_ORDERING",
+            1, 100, 100, my_qty=0.2, details="disabled-record",
+            notify_cfg={"webhook_enabled": True},
+        )
+        assert disabled_rec.notification_state == "not_required"
+
+        binding.is_enabled = True
+        await db.commit()
+        first_enabled = await router._record_execution(
+            db, binding, lead, account,
+            "BTCUSDT", "BTCUSDT", "BUY", "LONG", "RECONCILE_SOURCE", "BLOCKED_SOURCE_ORDERING",
+            1, 100, 100, my_qty=0.2, details="enabled-record-1",
+            notify_cfg={"webhook_enabled": True},
+        )
+        assert first_enabled.notification_state == "pending"
+
+        # Expire the previous guard notification outside the 24h window.
+        first_enabled.created_at = datetime.now(timezone.utc) - timedelta(hours=25)
+        await db.commit()
+        after_window = await router._record_execution(
+            db, binding, lead, account,
+            "BTCUSDT", "BTCUSDT", "BUY", "LONG", "RECONCILE_SOURCE", "BLOCKED_SOURCE_ORDERING",
+            1, 100, 100, my_qty=0.2, details="enabled-record-2",
+            notify_cfg={"webhook_enabled": True},
+        )
+        assert after_window.notification_state == "pending"
+        assert len((await db.scalars(select(NotificationOutbox))).all()) == 2
     dispatch.assert_not_awaited()

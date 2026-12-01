@@ -1427,14 +1427,13 @@ class CopyRouter:
                     and target_cfg.get("notify_on_risk_block", True)
                 )
             )
-            if status == "BLOCKED_KILL_SWITCH" and (not binding.is_enabled or not account.is_enabled):
-                # 已停用的绑定/账户是预期内的跳过：每个带单信号都会给它记一条
-                # BLOCKED_KILL_SWITCH，若再推送就会与在跑绑定的成交通知重复，
-                # 且已停用的账户不应出现在通知里。只记账，不推送。
+            if not binding.is_enabled or not account.is_enabled:
+                # 已停用的绑定/账户只记账、不推送，覆盖所有状态（含 BLOCKED_*、
+                # SKIPPED_*、EXECUTED、PARTIAL 等）：避免每个带单信号或
+                # BLOCKED_SOURCE_ORDERING 拦截逐条刷屏，且已停用账户不出现在通知里。
                 # 全局急停时绑定/账户仍为启用状态，不受此条影响，照常推送。
                 should_notify = False
-            if (should_notify and delivery is not None and _is_guard_outcome(status)
-                    and exact(my_qty) == 0):
+            if should_notify and delivery is not None and _is_guard_outcome(status):
                 # 同一投递事件已有已推送/待推送的风控结论：只记账，不再推送。
                 # 回执失败（failed）的结论不在此列，重新评估仍可补推。
                 already_notified = await db.scalar(select(ExecutionRecord.id).where(
@@ -1447,12 +1446,12 @@ class CopyRouter:
                         ExecutionRecord.status.in_(_GUARD_NO_TRADE_STATUSES))))
                 if already_notified is not None:
                     should_notify = False
-            if (should_notify and delivery is None and _is_guard_outcome(status)
-                    and exact(my_qty) == 0):
-                # 持仓差额路径没有投递事件，上面的按投递去重永不命中；持续低于
-                # 最小下单量的差额会每轮都记一条 SKIPPED 并各推一条钉钉，刷屏。
-                # 同一绑定/账户/品种/方向/状态在 24 小时内已有已推送/待推送的
-                # 风控结论时只记账，不再推送。
+            if should_notify and _is_guard_outcome(status):
+                # 启用绑定的风控结论（BLOCKED_*/SKIPPED_*/FAILED/ACCUMULATED_DEBT）
+                # 24 小时同窗去重：不依赖 delivery 为空或 my_qty==0（例如
+                # RECONCILE_SOURCE 的 BLOCKED_SOURCE_ORDERING 带投递且 my_qty 可能非零），
+                # 同一绑定/账户/品种/方向/状态在 24 小时内已有已推送或待推送记录时，
+                # 只记账不再推送。
                 window_start = datetime.now(timezone.utc) - timedelta(hours=24)
                 already_notified = await db.scalar(select(ExecutionRecord.id).where(
                     ExecutionRecord.id != rec.id,

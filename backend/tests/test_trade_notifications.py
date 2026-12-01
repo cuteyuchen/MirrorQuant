@@ -232,17 +232,19 @@ async def test_fanout_keeps_source_identity_and_does_not_duplicate_messages(monk
         await route(db, router, lead, orders)
         await route(db, router, lead, orders)
         rows = (await db.scalars(select(NotificationOutbox).order_by(NotificationOutbox.id))).all()
-        assert len(rows) == 3 * independent_fills
+        # 成交 120 秒同窗合并、风控结论 24 小时同窗去重：每个绑定只推第一条，
+        # 执行记录仍逐条落盘。
+        assert len(rows) == 3
         assert len((await db.scalars(select(ExecutionRecord))).all()) == 3 * independent_fills
         assert all(d.state == "APPLIED" for d in (await db.scalars(select(BindingDelivery))).all())
         headers = [json.loads(r.payload)["message"].split("\n\n")[0] for r in rows]
         assert len(set(headers)) == 1 and "加多" in headers[0] and "BTCUSDT" in headers[0]
         assert "【原仓位】 990.00 U → 【现仓位】 1,000.00 U" in headers[0]
         assert "金额 10.00 U" in headers[0]
-        assert [json.loads(r.payload)["event_type"] for r in rows] == [o for o in outcomes for _ in range(independent_fills)]
+        assert [json.loads(r.payload)["event_type"] for r in rows] == outcomes
         # 记账行仍每条独立，但都已封口并带同一事件键，发送时合并为一条。
         assert all(json.loads(r.payload).get("sealed") is True for r in rows)
-        assert len({json.loads(r.payload)["merge_key"] for r in rows}) == independent_fills
+        assert len({json.loads(r.payload)["merge_key"] for r in rows}) == 1
         assert all(json.loads(r.payload).get("lead_section") and json.loads(r.payload).get("follower_section")
                    for r in rows)
 
@@ -623,6 +625,10 @@ async def test_guard_dedup_is_scoped_per_delivery_event(monkeypatch):
         await _guard_record(router, db, binding, lead, account, "BLOCKED_SLIPPAGE", "Slippage 2.00% > max 1.00%")
         await _delivery_for(db, binding, "evt-b")
         await _guard_record(router, db, binding, lead, account, "BLOCKED_SLIPPAGE", "Slippage 2.00% > max 1.00%")
+        # 24 小时内同品种同方向同状态只推一条，不同状态在不同投递事件间仍照常通知。
+        assert await db.scalar(select(func.count()).select_from(NotificationOutbox)) == 1
+        await _delivery_for(db, binding, "evt-c")
+        await _guard_record(router, db, binding, lead, account, "BLOCKED_SPREAD", "Orderbook spread 0.50% exceeds guard 0.30%")
         assert await db.scalar(select(func.count()).select_from(NotificationOutbox)) == 2
     dispatch.assert_not_awaited()
 
