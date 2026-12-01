@@ -186,7 +186,7 @@ const showToday = computed(() => !props.readOnly
         <!-- 桌面端通过 grid stretch + relative/absolute 让今日动态与左侧持仓高度完全同步、不写死高度。 -->
         <div v-if="showTimeline" data-testid="timeline-cell" class="min-w-0 border-t border-border/50 pt-3.5 xl:border-l xl:border-t-0 xl:pl-4 xl:pt-0">
           <div class="min-w-0 xl:relative xl:h-full">
-            <LeadTimeline class="xl:absolute xl:inset-0" :events="lead.todayEvents" :positions="lead.positions" :accounts="readOnly ? null : accounts" :read-only="readOnly" :unbound="isUnbound" />
+            <LeadTimeline class="xl:absolute xl:inset-0" :events="lead.todayEvents" :positions="lead.positions" :accounts="readOnly ? null : accounts" :read-only="readOnly" :unbound="isUnbound || lead.activeBoundCount === 0" />
           </div>
         </div>
       </div>

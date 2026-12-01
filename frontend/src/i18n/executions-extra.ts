@@ -55,6 +55,8 @@ export const executionsAdditions: Record<string, readonly [string, string]> = {
   "state.BLOCKED_ORPHAN_CLOSE_EVIDENCE": ["平仓证据未确认，已拦截", "Blocked: unconfirmed close evidence"],
   "state.BLOCKED_ORPHAN_DETECTED": ["发现遗留持仓", "Orphan position detected"],
   "state.BLOCKED_PROTECTION_UNAVAILABLE": ["保护单不可用，已拦截", "Blocked: protection unavailable"],
+  "state.RECONCILED_REVIEW": ["审查已核销", "Review reconciled"],
+  "state.CANCELED_ORDER_NOT_FOUND": ["无此委托，已撤单", "Canceled: order not found on exchange"],
   "reason.WAITING_EXECUTION": ["金额累计中，尚未达到下单门槛", "Accumulating value below the order threshold"],
   "action.RECONCILE_SOURCE": ["核对来源", "Reconcile source"],
   "action.ORPHAN_ALERT": ["遗留持仓告警", "Orphan position alert"],

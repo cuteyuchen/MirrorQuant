@@ -80,6 +80,25 @@ async def test_commit_enqueues_once_before_broadcast_without_dispatch(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_burst_executions_coalesce_to_one_notification(monkeypatch):
+    dispatch = AsyncMock()
+    monkeypatch.setattr(NotificationService, "dispatch", dispatch)
+    async with get_session_factory()() as db:
+        router, binding, lead, account = await record_execution(db)
+        first = await router._record_execution(db, binding, lead, account,
+            "BTCUSDT", "BTC-USDT-SWAP", "SELL", "LONG", "PARTIAL_REDUCE", "EXECUTED",
+            1, 100, 100, notify_cfg={"webhook_enabled": True})
+        second = await router._record_execution(db, binding, lead, account,
+            "BTCUSDT", "BTC-USDT-SWAP", "SELL", "LONG", "PARTIAL_REDUCE", "EXECUTED",
+            1, 100, 100, notify_cfg={"webhook_enabled": True})
+        rows = list((await db.scalars(select(NotificationOutbox))).all())
+        assert len(rows) == 1
+        assert first.notification_state == "pending"
+        assert second.notification_state == "not_required"
+    dispatch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_drainer_marks_sent_and_does_not_send_again(monkeypatch):
     dispatch = AsyncMock(return_value={"webhook": {"ok": True}})
     monkeypatch.setattr(NotificationService, "dispatch", dispatch)

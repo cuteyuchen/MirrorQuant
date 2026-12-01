@@ -1463,6 +1463,20 @@ class CopyRouter:
                     ExecutionRecord.created_at >= window_start))
                 if already_notified is not None:
                     should_notify = False
+            if should_notify and status in ("EXECUTED", "PARTIAL"):
+                # 同一绑定/账户/品种/方向的成交在 120 秒内连发时只推第一条：
+                # 带单员分批小额减仓或积压事件集中放行会逐笔成交，逐条推送
+                # 会在群里刷屏。执行记录照常落盘，只是后续同窗成交不单独推送。
+                window_start = datetime.now(timezone.utc) - timedelta(seconds=120)
+                already_notified = await db.scalar(select(ExecutionRecord.id).where(
+                    ExecutionRecord.id != rec.id,
+                    ExecutionRecord.binding_id == binding.id, ExecutionRecord.account_id == account.id,
+                    ExecutionRecord.inst_id == inst_id, ExecutionRecord.position_side == position_side,
+                    ExecutionRecord.notification_state.in_(("pending", "sent")),
+                    ExecutionRecord.status.in_(("EXECUTED", "PARTIAL")),
+                    ExecutionRecord.created_at >= window_start))
+                if already_notified is not None:
+                    should_notify = False
             if should_notify:
                 source = json.loads(delivery.payload_json) if delivery is not None else None
                 unit = resolve_display_unit(target_cfg.get("display_unit"))
@@ -1862,15 +1876,24 @@ class CopyRouter:
                              is_open_leg(payload.get("side"), payload.get("positionSide")))):
                         state.review_reason = "Source interval overlaps a closed-cycle boundary"
             timestamps = {}
+            # 全部待处理均为减仓且已存有源端剩余库存时，迟到/同刻减仓交由
+            # 后面的快照库存校验统一证明合计减仓量；只要混有开仓或缺乏库存
+            # 基线，仍在此直接按迟到/同刻拦截，守住周期归属。
+            can_verify_late_close = (
+                state.source_remaining_qty is not None
+                and all(not is_open_leg(payload.get("side"), payload.get("positionSide"))
+                        for _delivery, payload in pending)
+            )
             for delivery, payload in pending:
                 timestamp = payload.get("_source_time_ms", payload.get("startTime")) or 0
+                open_leg = is_open_leg(payload.get("side"), payload.get("positionSide"))
                 if (type(timestamp) is not int or timestamp <= 0 or
                         (source_bound is not None and timestamp > source_bound)):
                     state.review_reason = "Missing, malformed or future source ordering evidence"
-                elif (timestamp <= state.source_time_ms and delivery.source_event_id != state.source_event_id):
+                elif (timestamp <= state.source_time_ms and delivery.source_event_id != state.source_event_id
+                        and not (not open_leg and can_verify_late_close)):
                     state.review_reason = "Late or equal source event conflicts with persisted position ordering"
-                timestamps.setdefault(timestamp, []).append(
-                    (delivery.source_event_id, is_open_leg(payload.get("side"), payload.get("positionSide"))))
+                timestamps.setdefault(timestamp, []).append((delivery.source_event_id, open_leg))
             for events in timestamps.values():
                 if len(events) <= 1:
                     continue
@@ -3015,7 +3038,9 @@ class CopyRouter:
                                     await db.commit()
                                     continue
                         if supported and state is not None and "_closed" not in batch:
-                            state.source_time_ms = batch.get("_source_time_ms", batch.get("startTime"))
+                            event_time = batch.get("_source_time_ms", batch.get("startTime")) or 0
+                            if event_time > state.source_time_ms:
+                                state.source_time_ms = event_time
                             state.source_event_id = delivery.source_event_id
                             state.source_remaining_qty = str(remaining_by_event[delivery.source_event_id])
                             if is_open_leg(batch.get("side"), batch.get("positionSide")):

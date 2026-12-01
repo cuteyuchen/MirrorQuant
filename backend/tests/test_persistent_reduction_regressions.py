@@ -217,9 +217,15 @@ async def assert_progress(workflow, filled, remaining, state, fill_records):
                 Decimal("0")) == Decimal(intent.filled_qty)
         outbox = (await db.scalars(select(NotificationOutbox).order_by(NotificationOutbox.id))).all()
         execution_notifications = [row for row in outbox if json.loads(row.payload)["event_type"] in ("EXECUTED", "PARTIAL")]
-        assert len(execution_notifications) == fill_records
-        assert {json.loads(row.payload)["execution_id"] for row in execution_notifications} == {
-            row.id for row in executions}
+        # 同窗成交通知合并：同一绑定/品种/方向 120 秒内只推第一条，
+        # 其余成交只记账不单独推送，避免分批成交刷屏。
+        assert len(execution_notifications) == min(fill_records, 1)
+        assert {json.loads(row.payload)["execution_id"] for row in execution_notifications} == (
+            {executions[0].id} if executions else set()
+        )
+        if executions:
+            assert executions[0].notification_state == "pending"
+            assert all(row.notification_state == "not_required" for row in executions[1:])
         assert all(row.status == "pending" and row.attempts == 0 for row in outbox)
         assert len({json.loads(row.payload)["event_key"] for row in outbox}) == len(outbox)
         assert all(json.loads(row.payload)["channels"] == ["outbox"] for row in outbox)

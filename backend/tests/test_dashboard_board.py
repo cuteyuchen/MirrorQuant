@@ -735,3 +735,29 @@ async def test_board_legacy_allocation_without_locked_ratio_reports_unknown_not_
     assert mine["state"] == "unknown"
     assert mine["expectedQty"] is None
     assert "缺少锁定比例" in (mine["reason"] or "")
+
+
+async def test_board_today_events_exclude_disabled_binding_records(board_state):
+    # 今日动态仅展示已启用绑定的执行记录，避免已停用/朋友绑定记录刷屏。
+    t = board_state
+    disabled_binding = CopyBinding(name="Disabled M", lead_id=t.lead.id, account_id=t.empty.id, is_enabled=False)
+    t.db.add(disabled_binding)
+    await t.db.flush()
+    t.db.add_all([
+        BindingDelivery(binding_id=t.binding.id, source_event_id="opening:1", source_sequence=START_MS + 1000,
+                        payload_json=json.dumps({"_source_key": "opening"}), state="APPLIED"),
+        BindingDelivery(binding_id=disabled_binding.id, source_event_id="opening:1", source_sequence=START_MS + 1000,
+                        payload_json=json.dumps({"_source_key": "opening"}), state="PENDING"),
+        ExecutionRecord(binding_id=t.binding.id, lead_id=t.lead.id, account_id=t.account.id,
+                        lead_name=t.lead.name, account_name=t.account.name, symbol="BTCUSDT", inst_id="BTCUSDT",
+                        side="BUY", position_side="LONG", action="OPEN_LONG", status="EXECUTED",
+                        my_qty=1, my_price=100, details="Confirmed", delivery_event_id="opening:1", created_at=NOW),
+        ExecutionRecord(binding_id=disabled_binding.id, lead_id=t.lead.id, account_id=t.empty.id,
+                        lead_name=t.lead.name, account_name=t.empty.name, symbol="BTCUSDT", inst_id="BTCUSDT",
+                        side="BUY", position_side="LONG", action="OPEN_LONG", status="BLOCKED_KILL_SWITCH",
+                        details="Binding is disabled", delivery_event_id="opening:1", created_at=NOW),
+    ])
+    await t.db.commit()
+    lead = (await build_board(t.db, now=NOW))["leads"][0]
+    assert [item["bindingId"] for item in lead["todayEvents"][0]["mine"]] == [t.binding.id]
+    assert lead["activeBoundCount"] == 1 and lead["boundCount"] == 2

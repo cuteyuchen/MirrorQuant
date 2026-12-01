@@ -655,9 +655,10 @@ async def build_board(db, *, now=None, owner_user_id=None):
                 item = mine_for(binding, source, allocation, allocation.inst_id)
                 orphans.append({**item, "symbol": symbol, "side": side})
         bound_ids = {b.id for b in bound}
+        enabled_bound_ids = {b.id for b in bound if b.is_enabled}
         events, realized, classifications_complete = _events(
             lead, snapshot, [d for d in deliveries if d.binding_id in bound_ids],
-            [r for r in records if r.lead_id == lead.id], start_ms, now_ms,
+            [r for r in records if r.lead_id == lead.id and r.binding_id in enabled_bound_ids], start_ms, now_ms,
         )
         counts_known = (classifications_complete and not fresh["stale"] and
                         (snapshot.get("meta") or {}).get("orderHistoryComplete") is True)

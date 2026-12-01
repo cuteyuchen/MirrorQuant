@@ -273,4 +273,64 @@ describe("今日动态", () => {
     wrappers.push(unboundWrapper);
     expect(unboundWrapper.text()).not.toContain("尚无对应执行结果");
   });
+  it("同品种同方向5分钟内连续减仓合并汇总，开仓及超窗或被加仓隔断的减仓不合并", () => {
+    const t0 = new Date("2026-12-01T10:00:00Z").getTime();
+    const events: BoardEvent[] = [
+      { id: 1, time: t0, symbol: "BTCUSDT", side: "LONG", action: "OPEN", qty: 1, price: 60000, realizedPnl: null, mine: [] },
+      { id: 2, time: t0 + 10_000, symbol: "BTCUSDT", side: "LONG", action: "OPEN", qty: 0.5, price: 60100, realizedPnl: null, mine: [] },
+      { id: 3, time: t0 + 60_000, symbol: "BTCUSDT", side: "LONG", action: "REDUCE", qty: 0.1, price: 61000, realizedPnl: 10,
+        mine: [{ bindingId: 1, accountName: "Main", status: "EXECUTED", qty: 0.05, price: 61000, slippagePct: 0.1, spreadPct: null, details: "Confirmed close fill 0.05; binding remaining 0.95" }] },
+      { id: 4, time: t0 + 120_000, symbol: "ETHUSDT", side: "SHORT", action: "ADD", qty: 2, price: 3000, realizedPnl: null, mine: [] },
+      { id: 5, time: t0 + 180_000, symbol: "BTCUSDT", side: "LONG", action: "REDUCE", qty: 0.2, price: 61500, realizedPnl: 20,
+        mine: [{ bindingId: 1, accountName: "Main", status: "EXECUTED", qty: 0.1, price: 61500, slippagePct: 0.2, spreadPct: null, details: "Confirmed close fill 0.1; binding remaining 0.85" }] },
+      { id: 6, time: t0 + 240_000, symbol: "BTCUSDT", side: "LONG", action: "REDUCE", qty: 0.4, price: 62000, realizedPnl: 40,
+        mine: [{ bindingId: 1, accountName: "Main", status: "SKIPPED_BELOW_MIN", qty: null, price: null, slippagePct: null, spreadPct: null, details: "Reducible quantity below exchange minimum; remainder retained" }] },
+      // 间隔超过 5 分钟（t0 + 240s -> t0 + 600s，间隔 360s）不合并
+      { id: 7, time: t0 + 600_000, symbol: "BTCUSDT", side: "LONG", action: "REDUCE", qty: 0.3, price: 62500, realizedPnl: 30, mine: [] },
+    ];
+    const wrapper = timeline(events);
+    const rows = wrapper.findAll("ol > li");
+    // 2 个 OPEN + 1 个 ETH ADD + 1 个合并 REDUCE (3 笔) + 1 个超窗 REDUCE = 5 条
+    expect(rows).toHaveLength(5);
+    expect(rows[0].text()).toContain("减仓");
+    expect(rows[0].text()).toContain("0.3");
+    expect(rows[1].text()).toContain("合并 3 笔");
+    expect(rows[1].text()).toContain("合计 0.7");
+    expect(rows[1].text()).toContain("+$70.00");
+    expect(rows[1].text()).toContain("0.15");
+    expect(rows[1].text()).toContain("可平数量低于交易所最小下单量，剩余额度已保留");
+    expect(rows[1].text()).not.toContain("Confirmed close fill");
+    expect(rows[2].text()).toContain("加仓");
+    expect(rows[2].text()).toContain("ETHUSDT");
+    expect(rows[3].text()).toContain("开仓");
+    expect(rows[4].text()).toContain("开仓");
+  });
+  it("动态中英文审查与核销详情完整转译为中文且全部绑定停用时不提示尚无执行结果", async () => {
+    const events: BoardEvent[] = [
+      { id: 1, time: Date.now(), symbol: "BTCUSDT", side: "LONG", action: "REDUCE", qty: 1, price: 65000, realizedPnl: null,
+        mine: [
+          { bindingId: 1, accountName: "Main", status: "BLOCKED_SOURCE_ORDERING", qty: null, price: null, slippagePct: null, spreadPct: null,
+            details: "Snapshot inventory conflicts with persisted source inventory; missing causal events or target; human reconciliation required" },
+          { bindingId: 2, accountName: "Sub", status: "RECONCILED_REVIEW", qty: 0, price: null, slippagePct: null, spreadPct: null,
+            details: "Review delivery evt:1 reconciled from durable evidence: no intents; no position held, close was a no-op; allocation and exchange both flat" },
+        ] },
+    ];
+    const wrapper = timeline(events);
+    expect(wrapper.text()).toContain("快照持仓与持久化来源账本冲突，缺少因果事件或平仓目标；需要人工核对");
+    expect(wrapper.text()).toContain("审查已核销");
+    expect(wrapper.text()).toContain("待审查投递 evt:1 已根据持久化证据核销：无关联订单意图且未持仓，平仓空操作，本地归属与交易所持仓均已归零");
+
+    const disabledLead = {
+      ...mockBoard.leads![0],
+      boundCount: 1,
+      activeBoundCount: 0,
+      todayEvents: [{ id: 9, time: Date.now(), symbol: "ETHUSDT", side: "LONG" as const, action: "OPEN" as const, qty: 1, price: 3000, realizedPnl: null, mine: [] }],
+    };
+    const comp = mount(LeadComparison, {
+      props: { lead: disabledLead, accounts: mockBoard.accounts, receivedAt: Date.now() },
+      global: { stubs: { RouterLink: { template: "<a><slot /></a>" } } },
+    });
+    wrappers.push(comp);
+    expect(comp.text()).not.toContain("尚无对应执行结果");
+  });
 });

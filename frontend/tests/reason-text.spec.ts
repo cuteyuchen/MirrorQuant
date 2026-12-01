@@ -42,4 +42,24 @@ describe("拦截详情转译为本地化原因行", () => {
     expect(reasonText("INSUFFICIENT_MARGIN")).toBe(t("reason.INSUFFICIENT_MARGIN"));
     expect(reasonText(null)).toBe(t("common.unknown"));
   });
+  it("审查阻塞、证据核销与兜底拼接正确转译", () => {
+    expect(reasonText("Snapshot inventory conflicts with persisted source inventory; missing causal events or target; human reconciliation required")).toBe(
+      `${t("reasonDetail.reviewSnapshotInventoryConflict")}；${t("reasonDetail.humanReconciliationRequired")}`,
+    );
+    expect(reasonText("Overlapping source intervals cannot prove causal ordering; human reconciliation required")).toBe(
+      `${t("reasonDetail.reviewOverlappingSourceIntervals")}；${t("reasonDetail.humanReconciliationRequired")}`,
+    );
+    expect(reasonText("Review delivery abc:1 reconciled from durable evidence: 2 terminal intent(s), requested 1.6, filled 1.6; allocation and exchange both flat")).toBe(
+      t("reasonDetail.reconciledReviewIntents", { deliveryId: "abc:1", count: "2", requested: "1.6", filled: "1.6" }),
+    );
+    expect(reasonText("Review delivery abc:1 reconciled from durable evidence: no intents; no position held, close was a no-op; allocation and exchange both flat")).toBe(
+      t("reasonDetail.reconciledReviewNoop", { deliveryId: "abc:1" }),
+    );
+    expect(reasonText("Confirmed close fill 0.5; binding remaining 1.5")).toBe(
+      t("reasonDetail.confirmedCloseFill", { fill: "0.5", remaining: "1.5" }),
+    );
+    expect(reasonText("Custom edge review cause; human reconciliation required")).toBe(
+      `Custom edge review cause；${t("reasonDetail.humanReconciliationRequired")}`,
+    );
+  });
 });
