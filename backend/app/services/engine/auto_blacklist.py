@@ -2,8 +2,10 @@
 
 The feature is scoped to one binding at a time. A symbol becomes eligible when
 the account has a non-zero position or a pending order on it while *no* binding
-owns any quantity of that symbol. Manually maintained blacklist entries are
-never removed; only rows in ``auto_blacklist_entries`` may be auto-removed.
+owns any quantity of that symbol. Blacklist entries exist only to isolate
+current exposure: once the account holds no position and no pending order on
+a symbol, its entry is removed immediately, whether it was added manually or
+automatically (user rule, 2026-12-01).
 """
 from __future__ import annotations
 
@@ -205,12 +207,14 @@ def compute_auto_blacklist_changes(
             add.append(symbol)
 
     remove: list[str] = []
-    for key in sorted(auto_keys):
-        if key in aligned_keys:
+    for key in sorted(current_keys):
+        if key in aligned_keys and key in auto_keys:
             remove.append(key)
             continue
         if key in physical or key in pending:
             continue
+        # No isolating exposure remains: the entry goes away at once,
+        # manual and automatic entries alike.
         remove.append(key)
 
     return AutoBlacklistDecision(add=tuple(add), remove=tuple(remove))
@@ -224,10 +228,11 @@ async def apply_auto_blacklist_changes(
 ) -> AutoBlacklistDecision:
     """Persist decisions, keeping the JSON blacklist and marker table in sync.
 
-    The marker row is the sole authority for automatic removal: a manually
-    added symbol has no marker and is therefore never auto-removed. Automatic
-    blacklist maintenance is deliberately silent: it updates state and logs
-    only, and never becomes a user notification.
+    Removal no longer requires a marker row: an entry whose symbol has no
+    remaining isolating exposure is dropped from the JSON blacklist, and its
+    marker row is deleted when one exists. Automatic blacklist maintenance
+    is deliberately silent: it updates state and logs only, and never
+    becomes a user notification.
     """
     if not decisions.add and not decisions.remove:
         return decisions
@@ -257,13 +262,13 @@ async def apply_auto_blacklist_changes(
 
     for symbol in decisions.remove:
         key = _symbol_key(symbol)
-        row = auto_by_key.get(key)
-        if row is None:
+        if key not in current_by_key:
             continue
         current = [item for item in current if _symbol_key(item) != key]
         current_by_key.pop(key, None)
-        await db.delete(row)
-        auto_by_key.pop(key, None)
+        row = auto_by_key.pop(key, None)
+        if row is not None:
+            await db.delete(row)
         applied_remove.append(str(symbol).strip().upper())
 
     if not applied_add and not applied_remove:

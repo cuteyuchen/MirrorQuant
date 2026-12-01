@@ -84,10 +84,27 @@ def test_auto_entry_removed_when_flat():
     assert d.remove == ("SOXLUSDT",)
 
 
-def test_manual_entry_never_removed():
+def test_manual_entry_removed_when_flat():
     d = compute_auto_blacklist_changes(
         enabled=True, current_blacklist=["SNDKUSDT"], auto_entries=[],
         positions=[], open_orders=[], allocations=[],
+    )
+    assert d.remove == ("SNDKUSDT",)
+
+
+def test_manual_entry_kept_while_position_open():
+    d = compute_auto_blacklist_changes(
+        enabled=True, current_blacklist=["ETHUSDT"], auto_entries=[],
+        positions=[_pos("ETHUSDT", "1.474", "long")], open_orders=[],
+        allocations=[], lead_positions=[_pos("ETHUSDT", "1439.76", "long")],
+    )
+    assert d.remove == ()
+
+
+def test_manual_entry_kept_while_order_pending():
+    d = compute_auto_blacklist_changes(
+        enabled=True, current_blacklist=["ETHUSDT"], auto_entries=[],
+        positions=[], open_orders=[_order("ETHUSDT")], allocations=[],
     )
     assert d.remove == ()
 
@@ -145,4 +162,20 @@ async def test_apply_auto_blacklist_changes_is_silent():
     assert result.add == ("TRUMPUSDT",)
     assert json.loads(binding.symbol_blacklist_json) == ["TRUMPUSDT"]
     assert [type(row).__name__ for row in db.added] == ["AutoBlacklistEntry"]
+    assert db.deleted == []
+
+
+@pytest.mark.asyncio
+async def test_apply_removes_manual_entry_without_marker():
+    db = _FakeDb()
+    binding = SimpleNamespace(
+        id=6, symbol_blacklist_json='["ETHUSDT", "SNDKUSDT"]', name="test", lead_id=1, owner_user_id=1,
+    )
+
+    result = await apply_auto_blacklist_changes(
+        db, binding, decisions=AutoBlacklistDecision(add=(), remove=("SNDKUSDT",)),
+    )
+
+    assert result.remove == ("SNDKUSDT",)
+    assert json.loads(binding.symbol_blacklist_json) == ["ETHUSDT"]
     assert db.deleted == []
