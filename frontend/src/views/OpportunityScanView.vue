@@ -353,7 +353,7 @@ onActivated(() => { void load(false); });
             <li v-for="row in history" :key="row.id" class="flex flex-wrap items-center gap-2 py-2">
               <StatusBadge :state="statusState(row.status)" />
               <span class="text-xs text-muted">{{ formatDateTime(row.createdAt) }} · {{ t(`opp.trigger.${row.trigger}`) }}</span>
-              <span class="ml-auto text-xs tabular-nums">{{ t("opp.readyCount") }} {{ row.summary.ready ?? 0 }} / {{ row.summary.total ?? 0 }}</span>
+              <span class="ml-auto text-xs tabular-nums">{{ t("opp.opportunitiesCount") }} {{ row.summary.opportunities ?? 0 }} · {{ t("opp.readyCount") }} {{ row.summary.ready ?? 0 }} / {{ row.summary.total ?? 0 }}</span>
               <p v-if="row.error" class="w-full text-xs text-danger">{{ reasonText(row.error) }}</p>
             </li>
           </ul>

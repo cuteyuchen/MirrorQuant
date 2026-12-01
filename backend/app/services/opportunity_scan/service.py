@@ -385,10 +385,14 @@ def serialize_signal(row: OpportunitySignal) -> Dict[str, Any]:
 
 def serialize_scan(scan: OpportunityScan, signals: Iterable[OpportunitySignal]) -> Dict[str, Any]:
     items = [serialize_signal(row) for row in signals]
+    summary = _json(scan.summary_json, {}) or {}
+    if "opportunities" not in summary:
+        counts = summary.get("counts") or {}
+        summary["opportunities"] = sum(int(counts.get(name) or 0) for name in OPPORTUNITY_CATEGORIES)
     return {
         "id": scan.id, "createdAt": scan.created_at.isoformat() if scan.created_at else None,
         "trigger": scan.trigger, "status": scan.status,
-        "summary": _json(scan.summary_json, {}) or {}, "error": scan.error, "signals": items,
+        "summary": summary, "error": scan.error, "signals": items,
     }
 
 

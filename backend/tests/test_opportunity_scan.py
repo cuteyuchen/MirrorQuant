@@ -683,6 +683,21 @@ def test_serialize_signal_handles_legacy_records_without_crashing():
     assert s_err["dataIssues"]
 
 
+def test_serialize_scan_derives_opportunities_for_legacy_summary():
+    from app.models.domain import OpportunityScan
+    from app.services.opportunity_scan.service import serialize_scan
+
+    scan = OpportunityScan(
+        id=7, trigger="scheduled", status="ok",
+        summary_json=json.dumps({
+            "counts": {"wait_short": 1, "excluded": 14}, "total": 15, "ready": 0,
+        }),
+    )
+    out = serialize_scan(scan, [])
+    assert out["summary"]["opportunities"] == 1
+    assert out["summary"]["ready"] == 0
+
+
 @pytest.mark.asyncio
 async def test_data_checks_penalties_and_error_path_in_run_scan(async_client):
     from app.core.database import get_session_factory
