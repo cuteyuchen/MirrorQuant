@@ -2061,8 +2061,31 @@ class CopyRouter:
         await db.commit()
         return states
 
+    @staticmethod
+    def _lead_leg_proven_closed(snapshot, active, symbol, position_side):
+        """带单员该腿已平的证据：快照可路由且该腿无活跃仓。
+
+        快照缺失、不可路由（证据不完整/过期）或该腿仍有活跃量时
+        一律返回 False，调用方不得放行调和。
+        """
+        if not isinstance(snapshot, dict) or not isinstance(snapshot.get("openPositions"), list):
+            return False
+        if not is_routable_snapshot(snapshot):
+            return False
+        leg = f"{symbol}_{position_side}"
+        if isinstance(active, dict):
+            return exact(active.get(leg) or 0) == 0
+        for position in snapshot.get("openPositions") or []:
+            if not isinstance(position, dict):
+                continue
+            if (str(position.get("symbol")) == str(symbol)
+                    and str(position.get("positionSide") or "").upper() == position_side
+                    and exact(position.get("qtyExact", position.get("qty")) or 0) != 0):
+                return False
+        return True
+
     async def _reconcile_review_deliveries(self, db, binding, lead, account, adapter, instruments,
-                                           deliveries, notify_cfg):
+                                           deliveries, notify_cfg, snapshot=None, active=None):
         """把已证明完成的待审查平仓投递转为 APPLIED，不再靠人工清。
 
         只处理同时满足四条的投递：①平仓事件（开仓与闭环事件绝不
@@ -2123,15 +2146,29 @@ class CopyRouter:
                 continue
             target = sum((exact(intent.requested_qty) for intent in attempts), Decimal("0"))
             filled = sum((exact(intent.filled_qty) for intent in attempts), Decimal("0"))
+            manual_close_proven = False
             if filled != target:
-                continue
+                # 意图未成交（如被拒）但离场已被其他证据证明完成：归属量与
+                # 物理仓已在上面确认双零、意图全部终态，再要求带单员该腿
+                # 在可路由快照中已无活跃仓（手动平仓证明）。快照证据不足
+                # （不可路由或该腿仍活跃）时绝不放行。
+                if not self._lead_leg_proven_closed(snapshot, active, symbol, position_side):
+                    continue
+                manual_close_proven = True
             delivery.exit_account_id = account.id
             delivery.exit_inst_id = inst_id
             delivery.exit_pos_side = position_side.lower()
             delivery.exit_allocation_id = allocation.id if allocation is not None else None
             delivery.exit_generation = allocation.generation if allocation is not None else 0
-            delivery.exit_initial_owned_qty = format_exact(target)
-            delivery.exit_target_qty = format_exact(target)
+            if manual_close_proven:
+                # 保留投递已记录的离场目标（真实归属量），成交量如实保留。
+                if delivery.exit_target_qty is None:
+                    delivery.exit_target_qty = format_exact(target)
+                if delivery.exit_initial_owned_qty is None:
+                    delivery.exit_initial_owned_qty = delivery.exit_target_qty
+            else:
+                delivery.exit_initial_owned_qty = format_exact(target)
+                delivery.exit_target_qty = format_exact(target)
             delivery.exit_filled_qty = format_exact(filled)
             delivery.exit_remaining_qty = "0"
             delivery.exit_progress = "COMPLETE"
@@ -2139,9 +2176,15 @@ class CopyRouter:
             previous_delivery = db.info.get("delivery")
             db.info["delivery"] = delivery
             try:
-                basis = (f"{len(attempts)} terminal intent(s), requested {format_exact(target)}, "
-                         f"filled {format_exact(filled)}" if attempts else
-                         "no intents; no position held, close was a no-op")
+                if manual_close_proven:
+                    basis = (f"{len(attempts)} terminal intent(s), requested {format_exact(target)}, "
+                             f"filled {format_exact(filled)}; exit satisfied outside intents: "
+                             f"allocation and exchange flat and lead leg closed in routable snapshot")
+                elif attempts:
+                    basis = (f"{len(attempts)} terminal intent(s), requested {format_exact(target)}, "
+                             f"filled {format_exact(filled)}")
+                else:
+                    basis = "no intents; no position held, close was a no-op"
                 await self._record_execution(
                     db, binding, lead, account, symbol, inst_id,
                     payload.get("side", ""), position_side, "RECONCILE_SOURCE", "RECONCILED_REVIEW",
@@ -3195,7 +3238,8 @@ class CopyRouter:
                         .order_by(BindingDelivery.source_sequence, BindingDelivery.source_event_id))).all()
                     ordering = await self._position_ordering(db, binding, all_deliveries, snapshot, active, received_at_ms)
                     await self._reconcile_review_deliveries(
-                        db, binding, lead, account, adapter, instruments, all_deliveries, notify_cfg)
+                        db, binding, lead, account, adapter, instruments, all_deliveries, notify_cfg,
+                        snapshot=snapshot, active=active)
                     await self._unpark_review_deliveries(db, binding, all_deliveries, ordering)
                     for delivery in all_deliveries:
                         await db.refresh(delivery)

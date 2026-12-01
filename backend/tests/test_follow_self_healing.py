@@ -293,11 +293,25 @@ def _review_delivery(t, event, side="SELL", position_side="LONG", sequence=None)
     return delivery
 
 
-async def _reconcile(t, exchange):
+async def _reconcile(t, exchange, snapshot=None, active=None):
     rows = (await t.db.scalars(select(BindingDelivery).where(
         BindingDelivery.binding_id == t.binding.id))).all()
     await t.router._reconcile_review_deliveries(
-        t.db, t.binding, t.lead, t.account, exchange, {"BTCUSDT": t.spec}, rows, {})
+        t.db, t.binding, t.lead, t.account, exchange, {"BTCUSDT": t.spec}, rows, {},
+        snapshot=snapshot, active=active)
+
+
+def _flat_snapshot():
+    return {"profile": {"marginBalance": 1000}, "openPositions": [],
+            "openPositionsMeta": {"source": "api", "authoritative": True, "complete": True,
+                                  "positionShow": True, "asOf": NOW_MS}}
+
+
+def _patch_snapshot_clock(monkeypatch):
+    monkeypatch.setattr("app.services.lead_collector.snapshot_clock.time.time",
+                        lambda: NOW_MS / 1000)
+    monkeypatch.setattr("app.services.lead_collector.binance_bapi.time.time",
+                        lambda: NOW_MS / 1000)
 
 
 async def test_review_close_with_filled_intents_reconciles(trading):
@@ -337,6 +351,60 @@ async def test_review_close_without_position_reconciles_as_noop(trading):
     assert delivery.exit_filled_qty == "0"
     record = await t.db.scalar(select(ExecutionRecord))
     assert record.status == "RECONCILED_REVIEW"
+
+
+async def test_review_close_rejected_intent_reconciles_when_lead_leg_closed(trading, monkeypatch):
+    """意图被拒零成交，但归属/物理双平且带单员该腿已平：调和完成、不下单。"""
+    t = trading
+    exchange = OfflineExchange()
+    _patch_snapshot_clock(monkeypatch)
+    t.account.positions_json = json.dumps([])
+    t.db.add(PositionAllocation(binding_id=t.binding.id, account_id=t.account.id,
+                                inst_id="BTCUSDT", pos_side="long", owned_qty=0, entry_cost=0))
+    delivery = _review_delivery(t, "evt-close-rejected")
+    delivery.exit_target_qty = "121.67"
+    delivery.exit_filled_qty = "0"
+    t.db.add(OrderIntent(id="mqrejected", binding_id=t.binding.id, account_id=t.account.id,
+                         inst_id="BTCUSDT", pos_side="long", source_event_id="evt-close-rejected",
+                         state="REJECTED", requested_qty="121", filled_qty="0",
+                         avg_px="0", reduce_only=True, target_usd="12100",
+                         source_time_ms=NOW_MS - 150_000, exchange_order_id=None))
+    await t.db.commit()
+    await _reconcile(t, exchange, snapshot=_flat_snapshot(), active={})
+    await t.db.refresh(delivery)
+    assert delivery.state == "APPLIED"
+    assert delivery.exit_progress == "COMPLETE"
+    assert delivery.exit_target_qty == "121.67"
+    assert delivery.exit_filled_qty == "0"
+    assert delivery.exit_remaining_qty == "0"
+    assert exchange.orders == []
+    record = await t.db.scalar(select(ExecutionRecord))
+    assert record.status == "RECONCILED_REVIEW"
+
+
+async def test_review_close_rejected_intent_stays_when_lead_leg_active(trading, monkeypatch):
+    """带单员该腿仍活跃时，零成交意图不得调和。"""
+    t = trading
+    exchange = OfflineExchange()
+    _patch_snapshot_clock(monkeypatch)
+    t.account.positions_json = json.dumps([])
+    t.db.add(PositionAllocation(binding_id=t.binding.id, account_id=t.account.id,
+                                inst_id="BTCUSDT", pos_side="long", owned_qty=0, entry_cost=0))
+    delivery = _review_delivery(t, "evt-close-rejected-active")
+    t.db.add(OrderIntent(id="mqrejected2", binding_id=t.binding.id, account_id=t.account.id,
+                         inst_id="BTCUSDT", pos_side="long",
+                         source_event_id="evt-close-rejected-active",
+                         state="REJECTED", requested_qty="121", filled_qty="0",
+                         avg_px="0", reduce_only=True, target_usd="12100",
+                         source_time_ms=NOW_MS - 150_000, exchange_order_id=None))
+    await t.db.commit()
+    await _reconcile(t, exchange, snapshot=current_snapshot("LONG"),
+                     active={"BTCUSDT_LONG": Decimal("1")})
+    await t.db.refresh(delivery)
+    assert delivery.state == "PENDING"
+    assert delivery.exit_progress == "REVIEW_REQUIRED"
+    assert exchange.orders == []
+    assert await t.db.scalar(select(ExecutionRecord)) is None
 
 
 async def test_review_close_with_owned_quantity_stays_in_review(trading):
