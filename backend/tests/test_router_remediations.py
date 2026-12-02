@@ -1034,6 +1034,8 @@ async def test_breaker_disabled_never_trips_and_missing_fill_price_not_counted(t
         t.db, t.binding, t.lead, t.account, "BTCUSDT", "BTCUSDT", "SELL", "LONG",
         "CLOSE_LONG", 1, 100, 100, "Close order error: Missing fill price for x", {}, {})
     assert t.binding.consecutive_failures == 4 and not t.binding.circuit_breaker_tripped
+    record = await t.db.scalar(select(ExecutionRecord).order_by(ExecutionRecord.id.desc()))
+    assert record.status == "PENDING_RECONCILE"
 
 
 async def test_better_entry_execution_recheck_skips_worse_price(trading):

@@ -3376,7 +3376,8 @@ class CopyRouter:
                         account.unrealized_pnl = sum(p.upl for p in positions)
                         account.positions_json = json.dumps([p.to_dict() for p in positions])
                         account.status, account.last_error = "connected", None
-                        batch["_freshness_at_ms"] = min(snapshot_times(snapshot).values())
+                        _times = snapshot_times(snapshot)
+                        batch["_freshness_at_ms"] = min(_times.values()) if _times else 0
                         observed = snapshot_observed_ms(snapshot)
                         if observed is not None:
                             batch["_observed_at_ms"] = observed
@@ -4165,6 +4166,8 @@ class CopyRouter:
         status: str = "FAILED",
     ) -> None:
         # 缺成交价后由对账自愈的执行不计失败；熔断关闭时不计数、不触发闩锁。
+        if "Missing fill price" in err_msg:
+            status = "PENDING_RECONCILE"
         if "Missing fill price" not in err_msg:
             if getattr(binding, "enable_circuit_breaker", False):
                 binding.consecutive_failures = (binding.consecutive_failures or 0) + 1
