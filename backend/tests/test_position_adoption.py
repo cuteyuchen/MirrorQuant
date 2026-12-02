@@ -422,8 +422,9 @@ async def test_manual_adopt_runs_inside_process_lead_events(trading, monkeypatch
     assert exchange.orders == []
 
 
-async def test_manual_adopt_preserves_existing_cycle_ratio_and_only_initializes_when_empty(trading):
-    # 持续认领对齐实盘数量时不得用 physical/lead_qty 重锁比例；原比例为空时才初始化。
+async def test_manual_adopt_syncs_locked_expectation_to_physical(trading):
+    # 持续认领对齐实盘数量时同步应持仓基准：expected 与归属量一致，
+    # lead 基准取当前带单量，锁定比例按 physical/lead_qty 重锁，不被旧基准稀释。
     t = trading
     from app.services.engine.sizer import format_exact
     t.db.add(PositionAllocation(
@@ -438,11 +439,11 @@ async def test_manual_adopt_preserves_existing_cycle_ratio_and_only_initializes_
     assert len(adopted) == 1
     alloc = await _allocation(t)
     assert alloc.owned_qty_exact == "1.2"
-    assert alloc.cycle_ratio_exact == "0.8"
-    assert alloc.expected_qty_exact == "0.8"
-    assert alloc.lead_qty_exact == "1"
+    assert alloc.expected_qty_exact == format_exact(Decimal("1.2"))
+    assert alloc.lead_qty_exact == "2"
+    assert alloc.cycle_ratio_exact == "0.6"
 
-    # 原锁定比例为空时，认领已存在仓位允许用 physical/lead_qty 初始化。
+    # 原锁定比例为空时，认领已存在仓位同样用 physical/lead_qty 初始化。
     alloc.cycle_ratio_exact = None
     alloc.expected_qty_exact = None
     alloc.lead_qty_exact = None
@@ -457,8 +458,34 @@ async def test_manual_adopt_preserves_existing_cycle_ratio_and_only_initializes_
     assert alloc.cycle_ratio_exact == "0.5"
 
 
-async def test_initial_adopt_preserves_existing_cycle_ratio_if_present(trading):
-    # 接入认领若遇到已有锁定比例则保留原值；新建仓位按 adoptable/lead 初始化。
+async def test_second_manual_adopt_does_not_dilute_cycle_ratio(trading):
+    # ANT 场景复刻：首次认领 6.74（带单量 3634.9），第二次手动加仓认领到 8.54
+    # （带单量 4605）；旧逻辑 expected 停在 6.74，后续分母涨到 8095.24 时
+    # 比例稀释到 0.141194%。修复后第二次认领即同步基准，比例保持约 0.185%。
+    t = trading
+    t.db.add(PositionAllocation(
+        binding_id=t.binding.id, account_id=t.account.id, inst_id="BTCUSDT", pos_side="long",
+        owned_qty=6.74, owned_qty_exact="6.74", entry_cost=674, entry_cost_exact="674",
+        cycle_ratio_exact="0.0018543", expected_qty_exact="6.74", lead_qty_exact="3634.9",
+        generation=1, opened_at_ms=100,
+    ))
+    await t.db.commit()
+    exchange = _exchange_with([_position(8.54)])
+    adopted = await _adopt_manual(t, exchange, _snapshot(qty="4605"))
+    assert len(adopted) == 1
+    alloc = await _allocation(t)
+    assert alloc.owned_qty_exact == "8.54"
+    assert alloc.expected_qty_exact == "8.54"
+    assert alloc.lead_qty_exact == "4605"
+    ratio = Decimal(alloc.cycle_ratio_exact)
+    assert ratio == Decimal("8.54") / Decimal("4605")
+    assert ratio > Decimal("0.00185")
+    # 带单量继续涨到 8095.24 时，应持仓量按锁定比例为约 15.01，不再是稀释后的 11.43。
+    assert Decimal("8095.24") * ratio > Decimal("15")
+
+
+async def test_initial_adopt_syncs_locked_expectation_to_physical(trading):
+    # 接入认领同步应持仓基准：expected 与归属量一致，按 adoptable/lead 重锁比例。
     t = trading
     t.db.add(PositionAllocation(
         binding_id=t.binding.id, account_id=t.account.id, inst_id="BTCUSDT", pos_side="long",
@@ -472,6 +499,6 @@ async def test_initial_adopt_preserves_existing_cycle_ratio_if_present(trading):
     assert len(adopted) == 1
     alloc = await _allocation(t)
     assert alloc.owned_qty_exact == "1"
-    assert alloc.cycle_ratio_exact == "0.75"
-    assert alloc.expected_qty_exact == "0.75"
+    assert alloc.cycle_ratio_exact == "1"
+    assert alloc.expected_qty_exact == "1"
     assert alloc.lead_qty_exact == "1"

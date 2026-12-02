@@ -474,14 +474,12 @@ class CopyRouter:
 
     @classmethod
     def _init_locked_expectation_if_empty(cls, allocation, base_qty: Decimal, lead_qty: Decimal) -> None:
-        """认领只对齐账本数量时保留既有锁定比例；仅在原锁定比例为空时用实盘/带单初始化。"""
-        if cls._positive_exact(allocation.cycle_ratio_exact) is not None:
-            return
-        existing_exp = cls._positive_exact(allocation.expected_qty_exact)
-        existing_lead = cls._positive_exact(allocation.lead_qty_exact)
-        if existing_exp is not None and existing_lead is not None:
-            allocation.cycle_ratio_exact = format_exact(existing_exp / existing_lead)
-            return
+        """认领对齐账本数量时同步应持仓基准：expected 与归属量一致、lead 基准取当前带单量。
+
+        旧逻辑在已有锁定比例时直接返回，归属量变化后 expected/lead 基准停留在旧值，
+        后续增量把带单分母推高而 expected 缺了认领增量，锁定比例被稀释。
+        认领即以实盘为准重锁：ratio = 实盘基币量 / 当前带单量。
+        """
         if base_qty > 0 and lead_qty > 0:
             allocation.expected_qty_exact = format_exact(base_qty)
             allocation.lead_qty_exact = format_exact(lead_qty)
