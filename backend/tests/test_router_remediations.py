@@ -1103,3 +1103,72 @@ async def test_better_entry_builds_short_at_better_price(trading):
         t.db, t.binding, t.lead, t.account, exchange, {"BTCUSDT": t.spec},
         _better_snapshot("SHORT", 90), 1000, {}, {}, {})
     assert len(exchange.orders) == 1
+
+
+async def test_better_entry_reevaluates_after_binding_reenabled(trading, monkeypatch):
+    t = trading
+    exchange = OfflineExchange()
+    exchange.get_positions.return_value = []
+    await prepare_event_router(t, exchange, monkeypatch)
+    t.binding.build_better_entry_positions = True
+    t.binding.better_entry_evaluated = True
+    t.binding.is_enabled = False
+    await t.db.commit()
+    snapshot = _better_snapshot("LONG", 110)
+    # 停用期间只重置评估标记，不建仓。
+    await t.router.process_lead_events(t.db, t.lead, [], [], snapshot, [t.proxy])
+    assert exchange.orders == [] and not t.binding.better_entry_evaluated
+    # 恢复启用后对停用期间的存量仓按优价规则评估并建仓。
+    t.binding.is_enabled = True
+    await t.db.commit()
+    await t.router.process_lead_events(t.db, t.lead, [], [], snapshot, [t.proxy])
+    assert len(exchange.orders) == 1 and t.binding.better_entry_evaluated
+    # 再次停用/启用不重复建仓（已有归属量跳过）。
+    t.binding.is_enabled = False
+    await t.db.commit()
+    await t.router.process_lead_events(t.db, t.lead, [], [], snapshot, [t.proxy])
+    t.binding.is_enabled = True
+    await t.db.commit()
+    await t.router.process_lead_events(t.db, t.lead, [], [], snapshot, [t.proxy])
+    assert len(exchange.orders) == 1
+
+
+async def test_better_entry_reevaluates_after_kill_switch_released(trading, monkeypatch):
+    t = trading
+    exchange = OfflineExchange()
+    exchange.get_positions.return_value = []
+    await prepare_event_router(t, exchange, monkeypatch)
+    t.binding.build_better_entry_positions = True
+    t.binding.better_entry_evaluated = True
+    kill = await t.db.get(SystemConfig, "global_kill_switch")
+    if kill is None:
+        kill = SystemConfig(key="global_kill_switch", value_json="true")
+        t.db.add(kill)
+    else:
+        kill.value_json = "true"
+    await t.db.commit()
+    snapshot = _better_snapshot("LONG", 110)
+    await t.router.process_lead_events(t.db, t.lead, [], [], snapshot, [t.proxy])
+    assert exchange.orders == [] and not t.binding.better_entry_evaluated
+    kill.value_json = "false"
+    await t.db.commit()
+    await t.router.process_lead_events(t.db, t.lead, [], [], snapshot, [t.proxy])
+    assert len(exchange.orders) == 1 and t.binding.better_entry_evaluated
+
+
+async def test_better_entry_reenabled_skips_worse_price(trading, monkeypatch):
+    t = trading
+    exchange = OfflineExchange()
+    exchange.get_positions.return_value = []
+    await prepare_event_router(t, exchange, monkeypatch)
+    t.binding.build_better_entry_positions = True
+    t.binding.better_entry_evaluated = True
+    t.binding.is_enabled = False
+    await t.db.commit()
+    snapshot = _better_snapshot("LONG", 90)
+    await t.router.process_lead_events(t.db, t.lead, [], [], snapshot, [t.proxy])
+    assert exchange.orders == [] and not t.binding.better_entry_evaluated
+    t.binding.is_enabled = True
+    await t.db.commit()
+    await t.router.process_lead_events(t.db, t.lead, [], [], snapshot, [t.proxy])
+    assert exchange.orders == [] and t.binding.better_entry_evaluated

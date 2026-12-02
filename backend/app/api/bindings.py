@@ -288,9 +288,13 @@ async def update_binding(
     if "symbol_map" in data:
         binding.symbol_map_json = json.dumps(data.pop("symbol_map") or {})
     _better_was = bool(getattr(binding, "build_better_entry_positions", False))
+    _was_enabled = bool(binding.is_enabled)
     for k, v in data.items():
         setattr(binding, k, v)
     if not _better_was and getattr(binding, "build_better_entry_positions", False):
+        binding.better_entry_evaluated = False
+    if not _was_enabled and binding.is_enabled:
+        # 停用期间带单员新开的存量仓要在恢复后重新按优价规则评估一次。
         binding.better_entry_evaluated = False
     RiskEngine.clear_disabled_loss_breaker(binding)
 
@@ -332,7 +336,11 @@ async def toggle_binding(
     current_user: User = Depends(get_current_user),
 ):
     binding = await _get_owned_binding(db, binding_id, current_user)
+    _was_enabled = bool(binding.is_enabled)
     binding.is_enabled = not binding.is_enabled
+    if not _was_enabled and binding.is_enabled:
+        # 重新启用后重置优价评估，补评估停用期间出现的存量仓。
+        binding.better_entry_evaluated = False
     await record_audit(
         db, "TOGGLE_BINDING", "binding", str(binding.id), f"Set enabled={binding.is_enabled}", current_user, request
     )
@@ -437,11 +445,24 @@ async def set_global_kill_switch(
     current_user: User = Depends(get_current_admin),
 ):
     row = await db.scalar(select(SystemConfig).where(SystemConfig.key == "global_kill_switch"))
+    _was_enabled = False
+    if row is not None:
+        try:
+            _was_enabled = json.loads(row.value_json) is True
+        except (TypeError, ValueError):
+            _was_enabled = False
     if row is None:
         row = SystemConfig(key="global_kill_switch", value_json=json.dumps(payload.enabled))
         db.add(row)
     else:
         row.value_json = json.dumps(payload.enabled)
+    if _was_enabled and not payload.enabled:
+        # 急停解除等同绑定实际恢复：重置优价评估，补评估急停期间的存量仓。
+        restored = (await db.scalars(select(CopyBinding).where(
+            CopyBinding.deleted_at.is_(None), CopyBinding.is_enabled.is_(True),
+            CopyBinding.build_better_entry_positions.is_(True)))).all()
+        for binding in restored:
+            binding.better_entry_evaluated = False
     await record_audit(
         db,
         "GLOBAL_KILL_SWITCH",

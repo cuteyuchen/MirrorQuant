@@ -2275,6 +2275,9 @@ class CopyRouter:
             return
         if not binding.is_enabled or not account.is_enabled or not is_routable_snapshot(snapshot):
             return
+        if bool(await self._get_config(db, "global_kill_switch", False)):
+            # 急停期间不评估、也不标记完成：解除后仍要补评估存量仓。
+            return
         symbol_map = json.loads(binding.symbol_map_json or "{}")
         whitelist = json.loads(binding.symbol_whitelist_json or "[]")
         blacklist = json.loads(binding.symbol_blacklist_json or "[]")
@@ -3203,6 +3206,17 @@ class CopyRouter:
                             logger.warning("Manual position adoption deferred for binding %s: exchange rate limit", binding.id)
                         else:
                             logger.exception("Manual position adoption deferred for binding %s", binding.id)
+                    _better_effectively_disabled = (
+                        not binding.is_enabled or not account.is_enabled
+                        or bool(await self._get_config(db, "global_kill_switch", False)))
+                    if (_better_effectively_disabled
+                            and getattr(binding, "build_better_entry_positions", False)
+                            and getattr(binding, "better_entry_evaluated", False)):
+                        # 绑定/账户停用或全局急停期间重置评估标记：恢复后存量仓
+                        # 重新按优价规则评估一次，避免停机期间的新仓被静默漏掉。
+                        # 这条也覆盖绕过接口直接改库启停的路径。
+                        binding.better_entry_evaluated = False
+                        await db.commit()
                     if binding.baseline_seeded and getattr(binding, "build_better_entry_positions", False) and not getattr(
                             binding, "better_entry_evaluated", False):
                         try:
