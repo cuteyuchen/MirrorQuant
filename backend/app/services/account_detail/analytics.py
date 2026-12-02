@@ -1066,9 +1066,9 @@ async def compute_pnl_breakdown(
             bb["commissionUsdt"] += comm_usdt
             bb["netPnlUsdt"] += rp - comm_usdt
 
-    if fills_covers_interval:
-        # 成交覆盖完整时，没有归属成交的绑定盈亏是已知零，不能留成未知，
-        # 更不能让账户的手动盈亏被误读成该绑定盈亏。
+    if fills_sync is not None and fills_sync.coverage_start_ms is not None and fills_sync.coverage_start_ms <= effective_start_ms:
+        # 成交窗口已覆盖区间起点时，没有归属成交的绑定盈亏按已存成交记为零，
+        # 不能留成未知，更不能让账户的手动盈亏被误读成该绑定盈亏。
         for binding in bindings or []:
             bind_buckets.setdefault(
                 binding.id,
