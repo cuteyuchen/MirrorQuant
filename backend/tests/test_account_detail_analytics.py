@@ -208,6 +208,35 @@ async def test_pnl_reconciliation_twr_drawdown_ignores_deposit_and_non_usdt_isol
 
 
 @pytest.mark.asyncio
+async def test_binding_pnl_zero_when_only_manual_fills_in_covered_interval():
+    engine, factory = await _make_session()
+    try:
+        async with factory() as db:
+            acct = _base_account()
+            lead = LeadSource(id=1, name="Alpha", platform="binance", portfolio_id="p1")
+            binding = CopyBinding(id=7, name="M-Test", lead_id=1, account_id=1)
+            db.add_all([acct, lead, binding])
+            db.add(AccountDatasetSyncState(account_id=1, dataset="fills", status="ok", coverage_start_ms=NOW_MS - 31 * DAY_MS, coverage_end_ms=NOW_MS))
+            db.add(AccountTradeFill(account_id=1, exchange="binance", exchange_fill_id="manual-zec", exchange_order_id="manual-order", symbol="ZECUSDT", inst_id="ZECUSDT", side="sell", position_side="long", qty=Decimal("10"), price=Decimal("822"), realized_pnl=Decimal("-250"), commission_amount=Decimal("4.11"), commission_asset="USDT", maker=False, occurred_at_ms=NOW_MS - 1_000, source_class="manual", binding_id=None))
+            await db.commit()
+
+            sync_states = list((await db.scalars(select(AccountDatasetSyncState))).all())
+            pnl = await compute_pnl_breakdown(db, acct, "30d", NOW_MS, sync_states, bindings=[binding])
+
+            assert pnl["attribution"]["manual"]["netPnlUsdt"] == pytest.approx(-254.11)
+            assert pnl["byBinding"] == [{
+                "bindingId": 7,
+                "bindingName": "M-Test",
+                "fillCount": 0,
+                "realizedPnlUsdt": 0.0,
+                "commissionUsdt": 0.0,
+                "netPnlUsdt": 0.0,
+            }]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_attribution_fee_single_fill_id_and_cycle_win_rate():
     engine, factory = await _make_session()
     try:

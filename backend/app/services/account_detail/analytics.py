@@ -1066,6 +1066,15 @@ async def compute_pnl_breakdown(
             bb["commissionUsdt"] += comm_usdt
             bb["netPnlUsdt"] += rp - comm_usdt
 
+    if fills_covers_interval:
+        # 成交覆盖完整时，没有归属成交的绑定盈亏是已知零，不能留成未知，
+        # 更不能让账户的手动盈亏被误读成该绑定盈亏。
+        for binding in bindings or []:
+            bind_buckets.setdefault(
+                binding.id,
+                {"fillCount": 0, "realizedPnlUsdt": Decimal("0"), "commissionUsdt": Decimal("0"), "netPnlUsdt": Decimal("0")},
+            )
+
     for sym, ff in funding_by_symbol.items():
         sym_buckets[sym]["fundingFeeUsdt"] += ff
 
