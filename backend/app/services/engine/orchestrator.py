@@ -993,8 +993,12 @@ class EngineOrchestrator:
             state = {"assets": {}}
         if cash_flow_is_fresh(state, today, now_ms):
             return None
+        usdt_asset = (state.get("assets") or {}).get("USDT") or {}
+        baseline_as_of_ms = usdt_asset.get("day_start_as_of_ms") if usdt_asset.get("date") == today else None
+        if isinstance(baseline_as_of_ms, bool) or not isinstance(baseline_as_of_ms, (int, float)):
+            baseline_as_of_ms = None
         try:
-            net_flow = await fetch_today_net_flow(adapter, "USDT", today)
+            net_flow = await fetch_today_net_flow(adapter, "USDT", today, start_ms=baseline_as_of_ms)
         except ExchangeAPIError as exc:
             if exc.code == "UNSUPPORTED_CASH_FLOW":
                 logger.debug("Cash-flow history unsupported for account %s", account.id)

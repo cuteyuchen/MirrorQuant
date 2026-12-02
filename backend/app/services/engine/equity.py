@@ -48,13 +48,16 @@ def observe_equity(account, balance):
     currency = balance.currency
     assets = state["assets"]
     baseline = assets.get(currency)
-    today = datetime.now(BEIJING_TZ).strftime("%Y-%m-%d")
+    now_beijing = datetime.now(BEIJING_TZ)
+    today = now_beijing.strftime("%Y-%m-%d")
+    now_ms = int(now_beijing.timestamp() * 1000)
     if baseline is None:
-        baseline = {"hwm": balance.eq, "day_start": balance.eq, "date": today}
+        baseline = {"hwm": balance.eq, "day_start": balance.eq, "date": today, "day_start_as_of_ms": now_ms}
         if currency == "USDT" and not state.get("legacy_unverified"):
             baseline["hwm"] = max(balance.eq, account.hwm_equity or 0)
             if account.day_start_date == today and (account.day_start_equity or 0) > 0:
                 baseline["day_start"] = account.day_start_equity
+                baseline.pop("day_start_as_of_ms", None)
         assets[currency] = baseline
     for field in ("hwm", "day_start"):
         if not isinstance(baseline[field], (int, float)) or not math.isfinite(baseline[field]) or baseline[field] < 0:
@@ -62,6 +65,7 @@ def observe_equity(account, balance):
     baseline["hwm"] = max(baseline["hwm"], balance.eq)
     if baseline["date"] != today or baseline["day_start"] <= 0:
         baseline["date"], baseline["day_start"] = today, balance.eq
+        baseline["day_start_as_of_ms"] = now_ms
     baseline["equity"], baseline["available"] = balance.eq, balance.avail_eq
     account.risk_equity_json = json.dumps(state, allow_nan=False)
     if currency == "USDT":

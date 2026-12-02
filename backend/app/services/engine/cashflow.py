@@ -46,13 +46,18 @@ def net_flow_from_transfers(
     return total
 
 
-async def fetch_today_net_flow(adapter: Any, asset: str, today: str) -> float:
-    """拉当日划转并求净额；拉不到（权限/网络/交易所不支持）时抛异常，调用方按未知处理。"""
-    start_ms, end_ms = beijing_day_window_ms(today)
-    rows = await adapter.get_futures_transfer_history(asset, start_ms, end_ms)
+async def fetch_today_net_flow(adapter: Any, asset: str, today: str, start_ms: Optional[int] = None) -> float:
+    """拉当日划转并求净额；拉不到（权限/网络/交易所不支持）时抛异常，调用方按未知处理。
+
+    start_ms 是日初基线实际捕获时刻：基线捕获前的划转已经包含在基线权益里，
+    再计入净划转会重复扣减（账户日内新建/首次同步时最容易发生）。
+    """
+    day_start_ms, end_ms = beijing_day_window_ms(today)
+    window_start_ms = max(day_start_ms, int(start_ms)) if start_ms is not None else day_start_ms
+    rows = await adapter.get_futures_transfer_history(asset, window_start_ms, end_ms)
     if not isinstance(rows, list):
         raise ValueError("Invalid futures transfer history")
-    return net_flow_from_transfers(rows, asset, start_ms, end_ms)
+    return net_flow_from_transfers(rows, asset, window_start_ms, end_ms)
 
 
 def stored_today_net_flow(state: Dict[str, Any], today: str) -> Optional[float]:

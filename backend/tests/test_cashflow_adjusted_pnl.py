@@ -84,6 +84,16 @@ async def test_fetch_today_net_flow_calls_adapter_with_day_window():
     assert args == ("USDT", START_MS, END_MS)
 
 
+@pytest.mark.asyncio
+async def test_fetch_today_net_flow_excludes_transfers_before_baseline_capture():
+    baseline_ms = START_MS + 27 * 60_000
+    adapter = SimpleNamespace(get_futures_transfer_history=AsyncMock(
+        return_value=[_row(218.0, 1, START_MS + 6 * 60_000), _row(10.0, 1, baseline_ms + 1000)]))
+    assert await fetch_today_net_flow(adapter, "USDT", TODAY, start_ms=baseline_ms) == pytest.approx(10.0)
+    args = adapter.get_futures_transfer_history.call_args.args
+    assert args == ("USDT", baseline_ms, END_MS)
+
+
 # ---- 适配器：收入历史 TRANSFER 条目 ----
 
 @pytest.mark.asyncio
