@@ -284,6 +284,68 @@ async def test_collateral_failure_exit_recovery_is_durable_and_idempotent(
 
 
 @pytest.mark.asyncio
+async def test_disabled_binding_close_signal_places_no_order(exit_delivery_workflow):
+    workflow = exit_delivery_workflow
+    async with get_session_factory()() as db:
+        binding = await db.get(CopyBinding, workflow.binding_id)
+        binding.is_enabled = False
+        await db.commit()
+        lead_snapshot = snapshot()
+        lead_snapshot["openPositions"] = []
+        lead_snapshot["openPositionsMeta"]["emptyVerified"] = True
+        lead = await db.get(LeadSource, workflow.lead_id)
+        lead.snapshot_json = json.dumps(lead_snapshot)
+        await db.commit()
+        await CopyRouter(CredentialVault()).process_lead_events(
+            db=db, lead=lead,
+            raw_orders=[order(orderId="disabled-exit", side="SELL", executedQty="10",
+                orderTime=workflow.source_time, orderUpdateTime=workflow.source_time)],
+            raw_closed=[], snapshot=lead_snapshot, proxies=[])
+
+    async with get_session_factory()() as db:
+        delivery = await db.scalar(select(BindingDelivery))
+        assert delivery.state == "APPLIED"
+        assert await db.scalar(select(OrderIntent)) is None
+        records = (await db.scalars(select(ExecutionRecord))).all()
+        assert len(records) == 1
+        assert records[0].status == "BLOCKED_KILL_SWITCH"
+        assert records[0].details == "Binding is disabled"
+        owned = await db.get(PositionAllocation, workflow.owned_id)
+        assert Decimal(owned.owned_qty_exact) == 4
+    workflow.adapter.place_order.assert_not_awaited()
+    assert workflow.position.pos == 10
+
+
+@pytest.mark.asyncio
+async def test_disabled_binding_manual_add_is_not_follow_closed(exit_delivery_workflow):
+    workflow = exit_delivery_workflow
+    workflow.position.pos = workflow.position.avail_pos = 11
+    async with get_session_factory()() as db:
+        binding = await db.get(CopyBinding, workflow.binding_id)
+        binding.is_enabled = False
+        await db.commit()
+        lead_snapshot = snapshot()
+        lead_snapshot["openPositions"] = []
+        lead_snapshot["openPositionsMeta"]["emptyVerified"] = True
+        lead = await db.get(LeadSource, workflow.lead_id)
+        lead.snapshot_json = json.dumps(lead_snapshot)
+        await db.commit()
+        await CopyRouter(CredentialVault()).process_lead_events(
+            db=db, lead=lead,
+            raw_orders=[order(orderId="disabled-manual-exit", side="SELL", executedQty="10",
+                orderTime=workflow.source_time, orderUpdateTime=workflow.source_time)],
+            raw_closed=[], snapshot=lead_snapshot, proxies=[])
+
+    async with get_session_factory()() as db:
+        assert await db.scalar(select(OrderIntent)) is None
+        owned = await db.get(PositionAllocation, workflow.owned_id)
+        assert Decimal(owned.owned_qty_exact) == 4
+        assert owned.generation == 1
+    workflow.adapter.place_order.assert_not_awaited()
+    assert workflow.position.pos == 11
+
+
+@pytest.mark.asyncio
 async def test_new_binding_baseline_does_not_consume_established_followers_event(monkeypatch):
     async with get_session_factory()() as db:
         lead, rows, _, calls, router = await make_workflow(db, monkeypatch, (True, False))

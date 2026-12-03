@@ -1011,14 +1011,19 @@ class CopyRouter:
                     elif order["reduce_only"]:
                         raise SourceExitUnproven("Source exit snapshot expired, superseded or incomparable before submission")
                     raise RuntimeError("Lead snapshot expired, superseded or incomparable before submission")
+            # Reload policy immediately before the durable submission boundary.
+            # A disabled binding/account must not create a new lead-follow
+            # intent for opens or exits. Software guard exits (no lead source
+            # evidence) remain allowed as protection for existing exposure.
+            await db.refresh(binding)
+            await db.refresh(account)
+            if (not binding.is_enabled or not account.is_enabled) and (
+                    not order["reduce_only"] or source_evidence is not None):
+                raise RuntimeError("Binding admission disabled")
             if not order["reduce_only"]:
                 if observed_at_ms and not 0 <= int(time.time() * 1000) - int(observed_at_ms) <= 30000:
                     raise RuntimeError("Lead snapshot expired before submission")
-                # Reload policy immediately before the durable submission boundary.
-                await db.refresh(binding)
-                await db.refresh(account)
-                if (not binding.is_enabled or not account.is_enabled or
-                        await self._get_config(db, "global_kill_switch", False)):
+                if await self._get_config(db, "global_kill_switch", False):
                     raise RuntimeError("Opening admission disabled")
             intent = OrderIntent(id=cid, binding_id=binding.id, account_id=account.id,
                 inst_id=order["inst_id"], pos_side=order["pos_side"],
@@ -2713,7 +2718,7 @@ class CopyRouter:
         的已跟足保护（SKIPPED_ALREADY_FOLLOWED）：订单流事件后到时，
         账上已跟足，直接跳过，不重复买入。
         """
-        if not binding.is_enabled:
+        if not binding.is_enabled or not account.is_enabled:
             return
         # 注意：source/positionShow 在 openPositionsMeta 里，不在顶层 meta 里
         # （顶层 meta 只有 generatedAt/detailOk 等；2026-11-22 曾误读顶层
@@ -2943,6 +2948,61 @@ class CopyRouter:
             except Exception:
                 logger.exception("Position-diff close deferred for binding %s %s", binding.id, symbol)
                 continue
+
+    async def _record_disabled_delivery_skip(
+        self, db: AsyncSession, binding: CopyBinding, lead: LeadSource, account: TradingAccount,
+        adapter: BaseExchangeAdapter, instruments: Dict[str, Any], delivery: BindingDelivery,
+        notify_cfg: Dict[str, Any],
+    ) -> None:
+        """Consume one lead delivery for a disabled binding without trading.
+
+        Stopped means stopped: opens, adds, reductions and closes are all
+        recorded as blocked and marked applied so a later re-enable cannot
+        replay stale lead signals.
+        """
+        try:
+            batch = json.loads(delivery.payload_json or "{}")
+        except (ValueError, TypeError):
+            batch = {}
+        source = batch.get("_closed") or batch
+        symbol = str(source.get("symbol") or "")
+        position_side = str(source.get("positionSide") or source.get("side") or "").upper()
+        if "_closed" in batch:
+            side = "SELL" if position_side == "LONG" else "BUY"
+            action = "RECONCILE_CLOSE"
+        else:
+            side = str(source.get("side") or "")
+            action = direction_label(side, position_side, not is_open_leg(side, position_side))
+        inst_id, _supported = adapter.resolve_symbol(
+            symbol, instruments, json.loads(binding.symbol_map_json or "{}")) if symbol else (symbol, False)
+        try:
+            lead_qty = exact(source.get("qtyExact", source.get("qty")) or 0)
+        except (ValueError, InvalidOperation, TypeError, AttributeError):
+            lead_qty = Decimal("0")
+        try:
+            lead_price = exact(source.get("avgPrice") or 0)
+        except (ValueError, InvalidOperation, TypeError, AttributeError):
+            lead_price = Decimal("0")
+        try:
+            lead_notional = exact(source.get("notionalExact", source.get("notional")) or (lead_qty * lead_price))
+        except (ValueError, InvalidOperation, TypeError, AttributeError):
+            lead_notional = Decimal("0")
+        details = "; ".join(reason for active, reason in (
+            (not binding.is_enabled, "Binding is disabled"),
+            (not account.is_enabled, "Account is disabled")) if active)
+        db.info["delivery"] = delivery
+        try:
+            await self._record_execution(
+                db, binding, lead, account, symbol, inst_id, side, position_side, action,
+                "BLOCKED_KILL_SWITCH", lead_qty, lead_price, lead_notional,
+                details=details, notify_cfg=notify_cfg, complete_delivery=False,
+            )
+        finally:
+            db.info.pop("delivery", None)
+        delivery.state = "APPLIED"
+        if delivery.exit_target_qty is not None:
+            delivery.exit_progress = "SKIPPED_DISABLED"
+        await db.commit()
 
     @serialized_execution
     async def process_lead_events(
@@ -3248,6 +3308,12 @@ class CopyRouter:
                     all_deliveries = (await db.scalars(select(BindingDelivery).where(
                         BindingDelivery.binding_id == binding.id)
                         .order_by(BindingDelivery.source_sequence, BindingDelivery.source_event_id))).all()
+                    if not binding.is_enabled or not account.is_enabled:
+                        for delivery in all_deliveries:
+                            if delivery.state != "APPLIED":
+                                await self._record_disabled_delivery_skip(
+                                    db, binding, lead, account, adapter, instruments, delivery, notify_cfg)
+                        continue
                     ordering = await self._position_ordering(db, binding, all_deliveries, snapshot, active, received_at_ms)
                     await self._reconcile_review_deliveries(
                         db, binding, lead, account, adapter, instruments, all_deliveries, notify_cfg,
@@ -3526,6 +3592,17 @@ class CopyRouter:
             )
             return
 
+        if not binding.is_enabled or not account.is_enabled:
+            await self._record_execution(
+                db, binding, lead, account, symbol, inst_id, side, ps, action,
+                "BLOCKED_KILL_SWITCH", lead_qty, lead_avg_px, lead_notional,
+                details="; ".join(reason for active, reason in (
+                    (not binding.is_enabled, "Binding is disabled"),
+                    (not account.is_enabled, "Account is disabled")) if active),
+                notify_cfg=notify_cfg,
+            )
+            return
+
         filt = RiskEngine.check_symbol_filter(symbol, whitelist, blacklist)
         if is_open and not filt.allowed:
             await self._record_execution(
@@ -3620,15 +3697,11 @@ class CopyRouter:
             return
 
         # CASE B: OPEN / ADD
-        if global_kill or not binding.is_enabled or not account.is_enabled:
+        if global_kill:
             await self._record_execution(
                 db, binding, lead, account, symbol, inst_id, side, ps, action,
                 "BLOCKED_KILL_SWITCH", lead_qty, lead_avg_px, lead_notional,
-                # 记录所有实际阻断原因，避免把账户停用误报为全局急停。
-                details="; ".join(reason for active, reason in (
-                    (global_kill, "Global kill switch is active"),
-                    (not binding.is_enabled, "Binding is disabled"),
-                    (not account.is_enabled, "Account is disabled")) if active),
+                details="Global kill switch is active",
                 notify_cfg=notify_cfg,
             )
             return
@@ -4212,6 +4285,17 @@ class CopyRouter:
         event_id = "closed:" + str(closed_pos.get("id") or closed_pos.get("positionId") or closed_at)
         if self._owned_qty(allocation) <= 0:
             return True
+        if not binding.is_enabled or not account.is_enabled:
+            await self._record_execution(
+                db, binding, lead, account, sym, inst_id,
+                "SELL" if raw_side == "LONG" else "BUY", raw_side, "RECONCILE_CLOSE",
+                "BLOCKED_KILL_SWITCH", self._owned_qty(allocation), 0, 0,
+                details="; ".join(reason for active, reason in (
+                    (not binding.is_enabled, "Binding is disabled"),
+                    (not account.is_enabled, "Account is disabled")) if active),
+                notify_cfg=notify_cfg,
+            )
+            return True
         source_evidence = (lead, {"_closed": closed_pos, "_event_id": event_id}, allocation)
         try:
             source_snapshot, saved_snapshot_required = await self._validate_exit_source(
@@ -4280,6 +4364,10 @@ class CopyRouter:
         res_cfg: Dict[str, Any] = resilience_cfg or await self._get_config(db, "resilience", DEFAULT_SYSTEM_CONFIG["resilience"]) or {}
         ntf_cfg: Dict[str, Any] = notify_cfg or await self._get_config(db, "notifications", DEFAULT_SYSTEM_CONFIG["notifications"]) or {}
         mode = str(res_cfg.get("auto_close_orphan_positions", "alert_only"))
+        if not binding.is_enabled or not account.is_enabled:
+            # A stopped binding never follows a lead exit, including the
+            # orphan auto-close path; it may only record an alert.
+            mode = "alert_only"
 
         symbol_map = json.loads(binding.symbol_map_json or "{}")
         lead_keys: set[tuple[str, str]] = set()

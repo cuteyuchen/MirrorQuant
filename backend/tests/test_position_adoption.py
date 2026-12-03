@@ -398,6 +398,18 @@ async def test_manual_adopt_skips_when_already_aligned(trading):
     assert (await t.db.scalars(select(ExecutionRecord))).all() == []
 
 
+async def test_manual_adopt_skips_disabled_binding(trading):
+    t = trading
+    await _seed_manual_allocation(t, 0.5)
+    t.binding.is_enabled = False
+    await t.db.commit()
+    exchange = _exchange_with([_position(1)])
+    assert await _adopt_manual(t, exchange, _snapshot()) == []
+    allocation = await _allocation(t)
+    assert allocation.owned_qty_exact == "0.5" and allocation.generation == 1
+    assert (await t.db.scalars(select(ExecutionRecord))).all() == []
+
+
 async def test_manual_adopt_skips_when_toggle_off(trading):
     t = trading
     t.binding.adopt_existing_positions = False

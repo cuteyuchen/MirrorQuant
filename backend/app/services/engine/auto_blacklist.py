@@ -318,15 +318,24 @@ async def reconcile_auto_blacklist(
     if not bool(getattr(binding, "auto_blacklist_manual", True)):
         return AutoBlacklistDecision(add=(), remove=())
 
-    allocations = list((await db.scalars(select(PositionAllocation).where(
-        PositionAllocation.account_id == account.id,
-    ))).all())
+    # Only enabled bindings own followable exposure. A disabled binding's
+    # frozen allocation must not make manual exposure look owned, otherwise
+    # a manual add while stopped could later be treated as followable.
+    allocations = list((await db.scalars(
+        select(PositionAllocation)
+        .join(CopyBinding, CopyBinding.id == PositionAllocation.binding_id)
+        .where(
+            PositionAllocation.account_id == account.id,
+            CopyBinding.deleted_at.is_(None),
+            CopyBinding.is_enabled.is_(True),
+        )
+    )).all())
     auto_rows = list((await db.scalars(select(AutoBlacklistEntry).where(
         AutoBlacklistEntry.binding_id == binding.id
     ))).all())
 
     lead_positions: list[Any] = []
-    lead = await db.get(LeadSource, binding.lead_id)
+    lead = await db.get(LeadSource, binding.lead_id) if binding.is_enabled else None
     if lead is not None:
         try:
             snapshot = json.loads(lead.snapshot_json or "{}")
