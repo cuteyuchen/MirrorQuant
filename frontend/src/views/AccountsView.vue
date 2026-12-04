@@ -279,7 +279,7 @@ onUnmounted(() => { active.value = false; });
           <EmptyState v-if="!row.positions?.length" :title="t(row.positions == null ? 'accts.positionsUnknown' : 'accts.positionsEmpty')" />
           <div v-else class="space-y-2.5 md:space-y-0 divide-y md:divide-border/50">
             <article v-for="position in positionRows(row)" :key="position.key"
-              class="rounded-xl border border-border/40 bg-background/40 p-2.5 md:grid md:items-center md:gap-3 md:rounded-none md:border-0 md:bg-transparent md:px-0 md:py-3 md:grid-cols-[minmax(0,1.2fr)_repeat(4,minmax(0,1fr))]">
+              class="rounded-xl border border-border/40 bg-background/40 p-2.5 md:grid md:items-center md:gap-3 md:rounded-none md:border-0 md:bg-transparent md:px-0 md:py-3 md:grid-cols-[minmax(0,1.2fr)_repeat(4,minmax(0,1fr))_minmax(11rem,auto)]">
               <div class="flex min-w-0 items-center justify-between gap-2 md:block">
                 <div class="min-w-0">
                   <h3 class="break-words text-sm font-bold">{{ position.symbol ?? t("common.unknown") }}</h3>
@@ -296,7 +296,7 @@ onUnmounted(() => { active.value = false; });
                 <dl class="min-w-0 text-right font-mono tabular-nums md:number"><dt class="font-sans text-[11px] text-muted">{{ t("board.mark") }}</dt><dd class="mt-0.5 font-semibold">{{ formatPrice(position.price) }}</dd><dd v-if="position.priceSource === 'estimated' || position.priceSource === 'entry'" class="text-[11px] text-warning">{{ t(`accts.price_${position.priceSource}`) }}</dd></dl>
               </div>
               <dl class="number hidden md:block"><dt class="text-xs text-muted">{{ t("common.pnl") }}</dt><dd :class="pnlClass(position.pnl)">{{ signedUsd(position.pnl) }} <span class="text-xs">{{ formatPct(position.pnlPct) }}</span></dd></dl>
-              <PositionActionButtons v-if="position.actionTarget && auth.user && auth.user.id === row.ownerUserId" class="mt-2 md:col-span-full md:mt-0" :disabled="busy" @action="kind => position.actionTarget && open(kind, row, position.actionTarget)" />
+              <PositionActionButtons v-if="position.actionTarget && auth.user && auth.user.id === row.ownerUserId" class="mt-2 md:mt-0 md:self-center" :disabled="busy" @action="kind => position.actionTarget && open(kind, row, position.actionTarget)" />
             </article>
           </div>
         </div>

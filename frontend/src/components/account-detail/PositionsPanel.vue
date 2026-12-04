@@ -97,6 +97,7 @@ function protectionTone(st: AccountDetailPosition["protection"]["status"]) {
                 <th class="number">{{ t("accountDetail.pos.colMarginRisk") }}</th>
                 <th class="number">{{ t("common.pnl") }}</th>
                 <th class="text-left">{{ t("accountDetail.pos.colProtection") }}</th>
+                <th class="text-right">{{ t("common.actions") }}</th>
               </tr>
             </thead>
             <tbody>
@@ -148,7 +149,9 @@ function protectionTone(st: AccountDetailPosition["protection"]["status"]) {
                     <span v-if="pos.protection.nearestSlPrice != null"> @ {{ formatPrice(pos.protection.nearestSlPrice) }}</span>
                     · TP {{ formatPct(pos.protection.tpCoveragePct, 0, false) }}
                   </div>
-                  <PositionActionButtons v-if="actionAccount && pos.qty" class="mt-2 !justify-start" :disabled="busy" @action="kind => actionAccount && open(kind, actionAccount, pos)" />
+                </td>
+                <td class="min-w-[11rem] whitespace-nowrap">
+                  <PositionActionButtons v-if="actionAccount && pos.qty" :disabled="busy" @action="kind => actionAccount && open(kind, actionAccount, pos)" />
                 </td>
               </tr>
             </tbody>
