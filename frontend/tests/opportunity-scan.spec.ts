@@ -83,7 +83,7 @@ const cleanScan: OpportunityScan = {
     suspect: 0,
     errors: 0,
     dataIssues: 0,
-    pool: { coin: 5, equity: 10 },
+    pool: { coin: 5, equity: 30 },
   },
   error: null,
   signals: [
@@ -228,7 +228,7 @@ describe("机会扫描页", () => {
   it("按执行度降序展示机会卡、三块分析、AI 复核结论与顶部汇总", async () => {
     const wrapper = await mountView(cleanScan);
     const text = wrapper.text();
-    expect(text).toContain("币圈前5 / 美股前10");
+    expect(text).toContain("币圈前5 / 美股前30");
     expect(text).toContain("机会数");
     expect(text).toContain("可开数");
     expect(text).toContain("数据异常数");

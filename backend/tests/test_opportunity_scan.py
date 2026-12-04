@@ -514,29 +514,29 @@ async def test_notify_dedup_and_correlation_aggregation(async_client, monkeypatc
     assert "QQQUSDT" not in message
 
 
-def test_select_symbol_pool_caps_coins_at_5_and_equities_at_10():
+def test_select_symbol_pool_caps_coins_at_5_and_equities_at_30():
     assert COIN_POOL_SIZE == 5
-    assert EQUITY_POOL_SIZE == 10
+    assert EQUITY_POOL_SIZE == 30
     info = [
         {"symbol": f"COIN{i}USDT", "quoteAsset": "USDT", "contractType": "PERPETUAL", "status": "TRADING"}
         for i in range(8)
     ] + [
         {"symbol": f"EQ{i}USDT", "quoteAsset": "USDT", "contractType": "TRADIFI_PERPETUAL",
          "underlyingType": "EQUITY", "status": "TRADING"}
-        for i in range(14)
+        for i in range(34)
     ]
     tickers = [
         {"symbol": f"COIN{i}USDT", "quoteVolume": str(1000 + i)} for i in range(8)
     ] + [
-        {"symbol": f"EQ{i}USDT", "quoteVolume": str(5000 + i)} for i in range(14)
+        {"symbol": f"EQ{i}USDT", "quoteVolume": str(5000 + i)} for i in range(34)
     ]
     pool = select_symbol_pool(info, tickers)
     coins = [item for item in pool if item["asset_class"] == "COIN"]
     equities = [item for item in pool if item["asset_class"] == "EQUITY"]
     assert len(coins) == 5
-    assert len(equities) == 10
+    assert len(equities) == 30
     assert [item["symbol"] for item in coins] == ["COIN7USDT", "COIN6USDT", "COIN5USDT", "COIN4USDT", "COIN3USDT"]
-    assert [item["symbol"] for item in equities][0] == "EQ13USDT"
+    assert [item["symbol"] for item in equities][0] == "EQ33USDT"
     assert [item["symbol"] for item in equities][-1] == "EQ4USDT"
 
 
@@ -775,7 +775,7 @@ async def test_data_checks_penalties_and_error_path_in_run_scan(async_client):
         assert fail["executionScore"] == 0
         assert fail["dataIssues"]
         assert latest["summary"]["dataIssues"] == 3
-        assert latest["summary"]["pool"] == {"coin": 5, "equity": 10}
+        assert latest["summary"]["pool"] == {"coin": 5, "equity": 30}
 
 
 @pytest.mark.asyncio

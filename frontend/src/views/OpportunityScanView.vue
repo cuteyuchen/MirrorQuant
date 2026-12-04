@@ -55,7 +55,7 @@ const anomalousSignals = computed(() => {
 });
 const scanPool = computed(() => ({
   coin: latest.value?.summary.pool?.coin ?? 5,
-  equity: latest.value?.summary.pool?.equity ?? 10,
+  equity: latest.value?.summary.pool?.equity ?? 30,
 }));
 
 const statusState = (status: string | null | undefined) => status === "ok" ? "healthy" : status === "failed" ? "error" : status === "partial" ? "warning" : "unknown";
