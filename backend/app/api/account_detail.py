@@ -62,7 +62,7 @@ router = APIRouter(prefix="/api/accounts", tags=["account-detail"])
 _TRADE_TYPE_RANK = {"fill": 3, "execution": 2, "order": 1}
 
 
-def _account_meta_out(a: TradingAccount) -> Dict[str, Any]:
+def _account_meta_out(a: TradingAccount, *, read_only: bool) -> Dict[str, Any]:
     return {
         "id": a.id,
         "ownerUserId": a.owner_user_id,
@@ -79,7 +79,7 @@ def _account_meta_out(a: TradingAccount) -> Dict[str, Any]:
         "lastSyncAtMs": dt_to_ms(a.last_sync_at),
         "lastError": redact_error_urls(redact_proxy_userinfo(a.last_error)) if a.last_error else None,
         "createdAt": to_utc_iso(a.created_at),
-        "readOnly": True,
+        "readOnly": read_only,
     }
 
 
@@ -393,7 +393,7 @@ async def get_account_detail(
     }
 
     return {
-        "account": _account_meta_out(account),
+        "account": _account_meta_out(account, read_only=account.owner_user_id != current_user.id),
         "risk": risk_section,
         "pnl": pnl_section,
         "positions": {

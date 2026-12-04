@@ -5,6 +5,9 @@ import { createMemoryHistory, createRouter } from "vue-router";
 import { api } from "@/api/client";
 import { mockResponse, mockWrite } from "@/mocks/board";
 import { useDataCacheStore } from "@/stores/dataCache";
+import { useI18n } from "@/i18n";
+import type { AccountDetailResponse } from "@/types/api";
+import PositionActionButtons from "@/components/PositionActionButtons.vue";
 import AccountDetailView from "@/views/AccountDetailView.vue";
 import AccountsView from "@/views/AccountsView.vue";
 
@@ -84,6 +87,7 @@ describe("跟单账户只读详情页 (/accounts/:id)", () => {
     expect(wrapper.text()).toContain("Main Futures");
     expect(wrapper.text()).toContain("BINANCE");
     expect(wrapper.text()).toContain("只读视图");
+    expect(wrapper.findComponent(PositionActionButtons).exists()).toBe(false);
     expect(posPanelText).toContain("$24,782.60");
     expect(posPanelText).toContain("BTCUSDT");
     expect(posPanelText).toContain("SOLUSDT");
@@ -239,4 +243,33 @@ describe("跟单账户只读详情页 (/accounts/:id)", () => {
     expect(api.post).toHaveBeenCalledWith("/api/accounts/2/detail/sync");
     expect(wrapper.text()).toContain("详情数据已同步");
   });
+});
+
+it("shows ownership when confirming an owner's position action and reloads live detail", async () => {
+  const { t } = useI18n();
+  vi.mocked(api.get).mockImplementation(async endpoint => {
+    const response = mockResponse(endpoint);
+    if (!endpoint.startsWith("/api/accounts/2/detail")) return response as never;
+    const detail = response as AccountDetailResponse;
+    return { ...detail, account: { ...detail.account, readOnly: false }, positions: {
+      ...detail.positions, items: detail.positions.items.map(position => ({ ...position, ownership: "mixed" })),
+    } } as never;
+  });
+  vi.mocked(api.post).mockResolvedValue({ refreshed: true });
+  const router = createTestRouter();
+  await router.push("/accounts/2");
+  const wrapper = mount(AccountDetailView, { global: { plugins: [router], stubs: { Teleport: true } } });
+  mounted.push(wrapper);
+  await flushPromises();
+  await wrapper.findComponent(PositionActionButtons).findAll("button")[1].trigger("click");
+  const dialog = wrapper.get('[role="dialog"]');
+  expect(dialog.text()).toContain(t("accountDetail.pos.ownership.mixed"));
+  expect(dialog.text()).toContain(t("positionAction.reconciliation"));
+  expect(api.post).not.toHaveBeenCalled();
+  vi.mocked(api.get).mockClear();
+  await dialog.get("form").trigger("submit");
+  await flushPromises();
+  expect(api.post).toHaveBeenCalledWith("/api/accounts/2/positions/close", expect.objectContaining({ instId: "BTCUSDT" }));
+  expect(api.get).toHaveBeenCalledWith(expect.stringContaining("/api/accounts/2/detail"), expect.anything());
+  expect(api.get).toHaveBeenCalledWith(expect.stringContaining("/api/accounts/2/orders?state=open"), expect.anything());
 });

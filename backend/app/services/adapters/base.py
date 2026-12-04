@@ -707,6 +707,9 @@ class BaseExchangeAdapter(ABC):
     async def get_positions(self) -> List[ExchangePosition]:
         raise NotImplementedError
 
+    async def get_live_positions(self) -> List[ExchangePosition]:
+        return await self.get_positions()
+
     @abstractmethod
     async def get_instruments(self, force_refresh: bool = False) -> Dict[str, InstrumentSpec]:
         raise NotImplementedError

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from decimal import Decimal
 import os
 from typing import Any, ClassVar, Dict, List, Literal, Optional
 from urllib.parse import urlsplit
@@ -261,6 +262,17 @@ class AccountUpdate(UpdateModel):
     is_enabled: Optional[bool] = None
     margin_mode: Optional[str] = Field(default=None, pattern="^(cross|isolated)$")
     position_mode: Optional[str] = Field(default=None, pattern="^(hedge|one_way)$")
+
+
+class AccountPositionAction(CamelModel):
+    inst_id: str = Field(min_length=1, max_length=128)
+    pos_side: Literal["long", "short"]
+
+
+class AccountPositionProtection(AccountPositionAction):
+    tp_px: Decimal | None = Field(default=None, gt=0, max_digits=38, decimal_places=24, allow_inf_nan=False)
+    sl_px: Decimal | None = Field(default=None, gt=0, max_digits=38, decimal_places=24, allow_inf_nan=False)
+
 
 class BindingCreate(CamelModel):
     name: str = Field(min_length=1, max_length=120)

@@ -4,12 +4,17 @@ import ErrorState from "./ErrorState.vue";
 import LoadingSkeleton from "./LoadingSkeleton.vue";
 import type { TableColumn } from "@/types/ui";
 // 同一份单元格插槽同时服务桌面表格与手机卡片，不引入横向滚动容器。
-withDefaults(defineProps<{
+const props = withDefaults(defineProps<{
   rows: T[]; columns: TableColumn[]; rowKey: (row: T) => string | number;
   rowTone?: (row: T) => string; loading?: boolean; error?: string;
   empty?: string; label: string; selectable?: boolean; expanded?: string | number | null;
+  expandedKeys?: ReadonlySet<string | number>;
 }>(), { loading: false, error: "", selectable: false });
 const emit = defineEmits<{ retry: []; select: [row: T] }>();
+function isExpanded(row: T) {
+  const key = props.rowKey(row);
+  return props.expandedKeys?.has(key) ?? props.expanded === key;
+}
 function select(event: Event, row: T) {
   if ((event.target as HTMLElement).closest("button,a,input,summary,select")) return;
   emit("select", row);
@@ -30,12 +35,12 @@ function select(event: Event, row: T) {
           <tbody>
             <template v-for="row in rows" :key="rowKey(row)">
               <tr :class="[rowTone?.(row), selectable ? 'cursor-pointer hover:bg-surface2/70' : 'hover:bg-surface2/40']"
-                :tabindex="selectable ? 0 : undefined" :aria-expanded="expanded == null ? undefined : expanded === rowKey(row)"
+                :tabindex="selectable ? 0 : undefined" :aria-expanded="expandedKeys == null && expanded == null ? undefined : isExpanded(row)"
                 @click="selectable && select($event, row)" @keydown.enter.self.prevent="selectable && emit('select', row)"
                 @keydown.space.self.prevent="selectable && emit('select', row)">
                 <td v-for="column in columns" :key="column.key" :class="column.numeric ? 'number' : ''"><slot :name="`cell-${column.key}`" :row="row" /></td>
               </tr>
-              <tr v-if="expanded === rowKey(row)"><td :colspan="columns.length" class="bg-background/50"><slot name="details" :row="row" /></td></tr>
+              <tr v-if="isExpanded(row)"><td :colspan="columns.length" class="bg-background/50"><slot name="details" :row="row" /></td></tr>
             </template>
           </tbody>
         </table>
@@ -56,8 +61,8 @@ function select(event: Event, row: T) {
               <slot :name="`cell-${column.key}`" :row="row" />
             </div>
           </div>
-          <button v-if="selectable && $slots['select-label']" type="button" class="button-secondary mt-3 w-full" :aria-expanded="expanded === rowKey(row)" @click="emit('select', row)"><slot name="select-label" /></button>
-          <div v-if="expanded === rowKey(row)" class="mt-3 border-t border-border/50 pt-3"><slot name="details" :row="row" /></div>
+          <button v-if="selectable && $slots['select-label']" type="button" class="button-secondary mt-3 w-full" :aria-expanded="isExpanded(row)" @click="emit('select', row)"><slot name="select-label" /></button>
+          <div v-if="isExpanded(row)" class="mt-3 border-t border-border/50 pt-3"><slot name="details" :row="row" /></div>
         </article>
       </div>
     </template>

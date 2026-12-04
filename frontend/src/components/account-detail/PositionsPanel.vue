@@ -3,9 +3,12 @@ import { computed } from "vue";
 import { useI18n } from "@/i18n";
 import { useDisplayUnit } from "@/composables/useDisplayUnit";
 import type { AccountDetailPosition, DatasetQualityInfo } from "@/types/api";
+import type { PositionActionAccount } from "@/types/ui";
 import { formatLeverage, formatPct, formatPrice, formatQty, formatUsd, signedUsd } from "@/utils/format";
 import { pnlClass, sideLabel } from "@/utils/status";
 import EmptyState from "@/components/EmptyState.vue";
+import PositionActions from "@/components/PositionActions.vue";
+import PositionActionButtons from "@/components/PositionActionButtons.vue";
 import DataQualityBadge from "./DataQualityBadge.vue";
 
 const props = defineProps<{
@@ -20,6 +23,8 @@ const props = defineProps<{
     ownedQty: number | null;
   }[];
   dataQuality: DatasetQualityInfo;
+  actionAccount?: PositionActionAccount | null;
+  refreshDetail?: () => Promise<unknown>;
 }>();
 
 const { t } = useI18n();
@@ -57,6 +62,7 @@ function protectionTone(st: AccountDetailPosition["protection"]["status"]) {
 </script>
 
 <template>
+  <PositionActions :refresh-detail="refreshDetail" v-slot="{ open, busy }">
   <section class="card" aria-labelledby="positions-panel-title">
     <header class="card-header">
       <div class="flex flex-wrap items-center gap-2">
@@ -142,6 +148,7 @@ function protectionTone(st: AccountDetailPosition["protection"]["status"]) {
                     <span v-if="pos.protection.nearestSlPrice != null"> @ {{ formatPrice(pos.protection.nearestSlPrice) }}</span>
                     · TP {{ formatPct(pos.protection.tpCoveragePct, 0, false) }}
                   </div>
+                  <PositionActionButtons v-if="actionAccount && pos.qty" class="mt-2 !justify-start" :disabled="busy" @action="kind => actionAccount && open(kind, actionAccount, pos)" />
                 </td>
               </tr>
             </tbody>
@@ -165,9 +172,11 @@ function protectionTone(st: AccountDetailPosition["protection"]["status"]) {
               <div><span class="text-muted">Liq: </span>{{ formatPrice(pos.liquidationPx) }}</div>
               <div class="text-right"><span class="text-muted">SL: </span>{{ formatPct(pos.protection.slCoveragePct, 0, false) }}</div>
             </div>
+            <PositionActionButtons v-if="actionAccount && pos.qty" :disabled="busy" @action="kind => actionAccount && open(kind, actionAccount, pos)" />
           </article>
         </div>
       </template>
     </div>
   </section>
+  </PositionActions>
 </template>

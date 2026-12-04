@@ -29,7 +29,7 @@ from app.services.account_detail.serializers import dt_to_ms
 from app.services.account_detail.snapshots import capture_equity_snapshot
 from app.services.account_detail.sync import due_detail_datasets, sync_account_detail
 from app.services.adapters.factory import create_exchange_adapter
-from app.services.adapters.base import BalanceInfo, ExchangeAPIError, get_collateral_balance, safe_decimal
+from app.services.adapters.base import BalanceInfo, BaseExchangeAdapter, ExchangeAPIError, get_collateral_balance, safe_decimal
 from app.services.analysis.pa_analyzer import PAAnalyzer
 from app.services.engine.cashflow import cash_flow_is_fresh, fetch_today_net_flow
 from app.core.time_util import BEIJING_TZ
@@ -1012,6 +1012,24 @@ class EngineOrchestrator:
             return None
         return {"net_flow": net_flow, "date": today, "updated_at_ms": now_ms}
 
+    async def account_adapter(
+        self, db: AsyncSession, account: TradingAccount, proxies: Optional[List[ProxyNode]] = None,
+    ) -> BaseExchangeAdapter:
+        if proxies is None:
+            proxies = list((await db.scalars(select(ProxyNode).order_by(ProxyNode.priority))).all())
+        proxy_url = ProxyManager.select_proxy_url(proxies, account.proxy_id, exchange=account.exchange)
+        adapter = create_exchange_adapter(
+            account_id=account.id,
+            exchange=account.exchange,
+            credentials=self.vault.decrypt_dict(account.encrypted_credentials),
+            environment=account.environment,
+            proxy_url=proxy_url,
+            margin_mode=account.margin_mode,
+            position_mode=account.position_mode,
+        )
+        adapter._time_offset_ms = int(getattr(account, "clock_offset_ms", 0) or 0)
+        return adapter
+
     @serialized_execution
     async def sync_account(
         self,
@@ -1021,21 +1039,8 @@ class EngineOrchestrator:
         resilience_cfg: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         await db.refresh(account)
-        if proxies is None:
-            proxies = list((await db.scalars(select(ProxyNode).order_by(ProxyNode.priority))).all())
         try:
-            creds = self.vault.decrypt_dict(account.encrypted_credentials)
-            proxy_url = ProxyManager.select_proxy_url(proxies, account.proxy_id, exchange=account.exchange)
-            adapter = create_exchange_adapter(
-                account_id=account.id,  # 凭据或出口变化由工厂自动失效。
-                exchange=account.exchange,
-                credentials=creds,
-                environment=account.environment,
-                proxy_url=proxy_url,
-                margin_mode=account.margin_mode,
-                position_mode=account.position_mode,
-            )
-            adapter._time_offset_ms = int(getattr(account, "clock_offset_ms", 0) or 0)
+            adapter = await self.account_adapter(db, account, proxies)
             clock_sec = int((resilience_cfg or {}).get("clock_sync_interval_sec", 300))
             now = time.time()
             if clock_sec > 0 and (now - self._last_clock_sync.get(account.id, 0.0)) >= clock_sec:

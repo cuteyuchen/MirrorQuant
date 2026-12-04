@@ -321,13 +321,16 @@ class BinanceAdapter(BaseExchangeAdapter):
             usdc_eq=balances.get("USDC", {}).get("equity", 0.0), asset_balances=balances,
         )
 
-    async def get_positions(self) -> List[ExchangePosition]:
+    async def get_live_positions(self) -> List[ExchangePosition]:
+        return await self.get_positions(force_refresh=True)
+
+    async def get_positions(self, *, force_refresh: bool = False) -> List[ExchangePosition]:
         cached = self._positions_cache
-        if cached is not None and time.monotonic() - cached[0] < self._POSITIONS_CACHE_TTL:
+        if not force_refresh and cached is not None and time.monotonic() - cached[0] < self._POSITIONS_CACHE_TTL:
             return cached[1]
         async with self._positions_lock:
             cached = self._positions_cache
-            if cached is not None and time.monotonic() - cached[0] < self._POSITIONS_CACHE_TTL:
+            if not force_refresh and cached is not None and time.monotonic() - cached[0] < self._POSITIONS_CACHE_TTL:
                 return cached[1]
             epoch = self._cache_epoch
             data = await self._request("GET", "/fapi/v2/positionRisk")

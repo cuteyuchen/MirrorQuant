@@ -63,8 +63,10 @@ const {
   fetchCashflows,
   fetchTrades,
   refreshAll,
+  refreshLive,
   triggerManualSync,
 } = useAccountDetail(accountId);
+const actionAccount = computed(() => detail.value?.account.readOnly === false ? detail.value.account : null);
 
 type TabKey = "positions" | "equity" | "cashflows" | "trades" | "performance";
 
@@ -136,7 +138,7 @@ function goAccounts() {
                 <ArrowLeft :size="14" />
                 {{ t("accountDetail.backToList") }}
               </button>
-              <span class="pill tone-neutral text-[11px]">
+              <span v-if="!actionAccount" class="pill tone-neutral text-[11px]">
                 <ShieldCheck :size="13" class="mr-1" />
                 {{ t("accountDetail.readOnlyBadge") }}
               </span>
@@ -226,10 +228,13 @@ function goAccounts() {
       >
         <RiskOverview :risk="detail.risk" />
         <PositionsPanel
+          :key="detail.account.id"
           :positions-known="detail.positions.positionsKnown"
           :items="detail.positions.items"
           :orphan-allocations="detail.positions.orphanAllocations"
           :data-quality="detail.positions.dataQuality"
+          :action-account="actionAccount"
+          :refresh-detail="refreshLive"
         />
         <OpenOrdersPanel
           :orders="openOrders"

@@ -5,13 +5,14 @@ import { ArrowUpRight, ChevronDown, Pencil, Plus, RefreshCw, Trash2, Wifi } from
 import { api, ApiError, isCancelled } from "@/api/client";
 import { useDataCacheStore } from "@/stores/dataCache";
 import { useBoardStore } from "@/stores/board";
+import { useAuthStore } from "@/stores/auth";
 import { useAsyncAction } from "@/composables/useAsyncAction";
 import { useNow } from "@/composables/useNow";
 import { useI18n } from "@/i18n";
 import { useDisplayUnit } from "@/composables/useDisplayUnit";
 import type { Account, AccountTestResult } from "@/types/api";
 import { finiteNumber, formatDateTime, formatPct, formatPrice, formatQty, formatUsd, signedUsd, timestampMs } from "@/utils/format";
-import { pnlClass, sideLabel } from "@/utils/status";
+import { normalizeSide, pnlClass, sideLabel } from "@/utils/status";
 import { errorMessage, reasonText } from "@/utils/errors";
 import PageHeader from "@/components/PageHeader.vue";
 import DataTable from "@/components/DataTable.vue";
@@ -20,10 +21,13 @@ import AccountFormModal from "@/components/AccountFormModal.vue";
 import EnvBadge from "@/components/EnvBadge.vue";
 import StatusBadge from "@/components/StatusBadge.vue";
 import FreshnessStamp from "@/components/FreshnessStamp.vue";
+import PositionActions from "@/components/PositionActions.vue";
+import PositionActionButtons from "@/components/PositionActionButtons.vue";
 
 defineOptions({ name: "AccountsView" });
 const cache = useDataCacheStore();
 const board = useBoardStore();
+const auth = useAuthStore();
 const route = inject(routeLocationKey, null);
 const router = inject(routerKey, null);
 function openDetail(id: number) {
@@ -39,7 +43,7 @@ const proxies = computed(() => cache.proxies?.data || []);
 const showModal = ref(false);
 const editing = ref<Account | null>(null);
 const testResult = ref<Record<number, AccountTestResult>>({});
-const expanded = ref<number | null>(null);
+const expanded = ref(new Set<number>());
 const loading = ref(false);
 const loadError = ref("");
 const active = ref(false);
@@ -84,7 +88,10 @@ function issue(account: Account) {
 }
 function severity(account: Account) { return issue(account) ? account.lastError || metrics(account).status?.toLowerCase() === "error" || testResult.value[account.id]?.ok === false ? 2 : 1 : 0; }
 function rowTone(account: Account) { return severity(account) === 2 ? "bg-danger/5" : severity(account) === 1 ? "bg-warning/5" : ""; }
-function toggleDetails(account: Account) { expanded.value = expanded.value === account.id ? null : account.id; }
+function toggleDetails(account: Account) {
+  if (expanded.value.has(account.id)) expanded.value.delete(account.id);
+  else expanded.value.add(account.id);
+}
 function positionRows(account: Account) {
   // 数量和价格保留交易所实际单位；盈亏百分比按实际占用保证金 (ROE%) 计算，而非名义价值百分比。
   return (account.positions || []).map(position => {
@@ -101,6 +108,7 @@ function positionRows(account: Account) {
       : (notional != null && notional > 0 && leverage != null && leverage > 0 ? notional / leverage : null);
     const fallbackPct = position.uplRatio == null ? finiteNumber(position.uPnLRoePct) : position.uplRatio * 100;
     const pnlPct = upl != null && marginUsd != null && marginUsd > 0 ? (upl / marginUsd) * 100 : fallbackPct;
+    const posSide = normalizeSide(position.posSide ?? position.positionSide, qty);
     return {
       key: `${position.instId ?? position.symbol}:${position.posSide ?? position.positionSide}:${position.cTime ?? position.openTime}`,
       symbol: position.symbol ?? position.instId, side: sideLabel(position.posSide ?? position.positionSide, qty),
@@ -108,6 +116,10 @@ function positionRows(account: Account) {
       price: validPrice,
       priceSource: position.priceSource, pnl: upl,
       pnlPct, leverage,
+      actionTarget: position.instId && qty && posSide !== "UNKNOWN" ? {
+        instId: position.instId, symbol: position.symbol ?? position.instId, posSide, qty: Math.abs(qty),
+        curPx: position.priceSource === "estimated" ? null : validPrice, avgPx: position.avgPx ?? position.avgEntry,
+      } : null,
     };
   });
 }
@@ -163,19 +175,20 @@ watch(() => board.receivedAt, (next, previous) => {
     void cache.fetchAccounts(true);
   }
 });
-watch(
-  () => [route?.query?.account, rows.value.length] as const,
-  ([raw]) => {
-    const target = Number(Array.isArray(raw) ? raw[0] : raw);
-    if (!Number.isInteger(target) || target <= 0) return;
-    if (!rows.value.some(account => account.id === target)) return;
-    expanded.value = target;
-    void nextTick(() => {
-      document.getElementById(`account-row-${target}`)?.scrollIntoView?.({ behavior: "smooth", block: "center" });
-    });
-  },
-  { immediate: true },
-);
+const focusedAccount = computed(() => {
+  const raw = route?.query?.account;
+  const target = Number(Array.isArray(raw) ? raw[0] : raw);
+  return Number.isInteger(target) && target > 0 && rows.value.some(account => account.id === target) ? target : null;
+});
+watch(focusedAccount, target => {
+  if (target == null) return;
+  expanded.value.add(target);
+  void nextTick(() => {
+    const desktop = document.getElementById(`account-row-${target}`);
+    const mobile = document.getElementById(`account-card-${target}`);
+    (mobile?.getClientRects().length ? mobile : desktop)?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+  });
+}, { immediate: true });
 onMounted(() => { active.value = true; void load(); });
 onActivated(() => { active.value = true; void load(); });
 onDeactivated(() => { active.value = false; });
@@ -185,7 +198,8 @@ onUnmounted(() => { active.value = false; });
   <div class="space-y-5">
     <PageHeader :title="t('accts.title')" :summary="summary"><template #actions><button class="icon-button" :disabled="loading || pending" :aria-label="t('common.refresh')" :title="t('common.refresh')" @click="load(true)"><RefreshCw :size="18" :class="{ 'animate-spin': loading }" /></button><button class="button-primary" :disabled="pending" @click="edit(null)"><Plus :size="17" />{{ t("accts.addBtn") }}</button></template></PageHeader>
     <p v-if="error" class="error-banner" role="alert">{{ error }}</p>
-    <DataTable :rows="rows" :label="t('accts.title')" :row-key="row => row.id" :row-tone="rowTone" :loading="loading" :error="loadError" :empty="t('accts.emptyTitle')" selectable :expanded="expanded" @select="toggleDetails" @retry="load(true)" :columns="[
+    <PositionActions v-slot="{ open, busy }">
+    <DataTable :rows="rows" :label="t('accts.title')" :row-key="row => row.id" :row-tone="rowTone" :loading="loading" :error="loadError" :empty="t('accts.emptyTitle')" selectable :expanded-keys="expanded" @select="toggleDetails" @retry="load(true)" :columns="[
       { key: 'account', label: t('accts.account'), width: '15%', mobileWide: true },
       { key: 'funds', label: t('accts.funds'), numeric: true, width: '13%' },
       { key: 'today', label: t('board.todayPnl'), numeric: true, width: '12%' },
@@ -196,7 +210,7 @@ onUnmounted(() => { active.value = false; });
       { key: 'actions', label: t('common.actions'), width: '20%' },
     ]">
       <!-- 无空格长名称也可收缩换行，不挤出固定尺寸的展开按钮。 -->
-      <template #cell-account="{ row }"><div :id="`account-row-${row.id}`"><p class="flex items-start justify-between gap-2 font-semibold"><span class="min-w-0 flex-1 [overflow-wrap:anywhere]">{{ row.name ?? t("common.unknown") }}</span><ChevronDown :size="16" class="mt-0.5 shrink-0 text-muted" :class="{ 'rotate-180': expanded === row.id }" aria-hidden="true" /></p><div class="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted"><span>{{ row.exchange?.toUpperCase() ?? t("common.unknown") }}</span><EnvBadge :environment="row.environment" /></div></div></template>
+      <template #cell-account="{ row }"><div :id="`account-row-${row.id}`"><p class="flex items-start justify-between gap-2 font-semibold"><span class="min-w-0 flex-1 [overflow-wrap:anywhere]">{{ row.name ?? t("common.unknown") }}</span><ChevronDown :size="16" class="mt-0.5 shrink-0 text-muted" :class="{ 'rotate-180': expanded.has(row.id) }" aria-hidden="true" /></p><div class="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted"><span>{{ row.exchange?.toUpperCase() ?? t("common.unknown") }}</span><EnvBadge :environment="row.environment" /></div></div></template>
       <template #cell-funds="{ row }"><strong class="text-base">{{ formatUsd(equity(row)) }}</strong><p class="text-xs text-muted">{{ t("accts.available") }} {{ formatUsd(metrics(row).available) }}</p></template>
       <template #cell-today="{ row }"><strong :class="pnlClass(accountBoard(row)?.todayPnl)">{{ signedUsd(accountBoard(row)?.todayPnl) }}</strong><p class="text-xs" :class="pnlClass(accountBoard(row)?.todayPnlPct)">{{ formatPct(accountBoard(row)?.todayPnlPct) }}</p></template>
       <template #cell-unrealized="{ row }"><span :class="pnlClass(metrics(row).unrealized)">{{ signedUsd(metrics(row).unrealized) }}</span></template>
@@ -205,7 +219,7 @@ onUnmounted(() => { active.value = false; });
       <template #cell-status="{ row }"><div class="flex flex-wrap items-center gap-2"><StatusBadge :state="row.isEnabled == null ? 'unknown' : row.isEnabled === false ? 'disabled' : metrics(row).status" /><label class="inline-flex min-h-11 items-center gap-2 text-xs"><input type="checkbox" role="switch" :checked="row.isEnabled === true" :aria-label="t('accts.enabledFor', { name: row.name ?? '—' })" :disabled="pending || row.isEnabled == null" @change="change(row, 'toggle', $event)" /><span>{{ t(row.isEnabled == null ? "state.UNKNOWN" : row.isEnabled ? "common.enabled" : "common.disabled") }}</span></label></div><p v-if="issue(row)" class="mt-1 break-words text-xs" :class="severity(row) === 2 ? 'text-danger' : 'text-warning'">{{ issue(row) }}</p></template>
       <template #cell-actions="{ row }"><div class="flex flex-wrap items-center justify-end gap-1" @click.stop><button type="button" class="button-secondary min-h-8 px-2 py-1 text-xs" :aria-label="t('accts.detail')" @click="openDetail(row.id)"><ArrowUpRight :size="14" />{{ t("accts.detail") }}</button><button type="button" class="button-secondary min-h-8 px-2 py-1 text-xs" :disabled="pending" :aria-label="t('common.edit')" @click="edit(row)"><Pencil :size="14" />{{ t("common.edit") }}</button><button type="button" class="button-secondary min-h-8 px-2 py-1 text-xs" :disabled="pending" :aria-label="t('accts.test')" @click="test(row)"><Wifi :size="14" />{{ t("accts.testShort") }}</button><button type="button" class="button-secondary min-h-8 px-2 py-1 text-xs" :disabled="pending" :aria-label="t('accts.sync')" @click="sync(row)"><RefreshCw :size="14" />{{ t("accts.syncShort") }}</button><button type="button" class="button-danger min-h-8 px-2 py-1 text-xs" :disabled="pending" :aria-label="t('common.delete')" @click="change(row, 'delete')"><Trash2 :size="14" />{{ t("common.delete") }}</button></div></template>
       <template #mobile-card="{ row }">
-        <div class="space-y-3">
+        <div :id="`account-card-${row.id}`" class="space-y-3">
           <div class="flex items-start justify-between gap-2">
             <div class="min-w-0 flex-1">
               <div class="flex items-center gap-2">
@@ -282,11 +296,13 @@ onUnmounted(() => { active.value = false; });
                 <dl class="min-w-0 text-right font-mono tabular-nums md:number"><dt class="font-sans text-[11px] text-muted">{{ t("board.mark") }}</dt><dd class="mt-0.5 font-semibold">{{ formatPrice(position.price) }}</dd><dd v-if="position.priceSource === 'estimated' || position.priceSource === 'entry'" class="text-[11px] text-warning">{{ t(`accts.price_${position.priceSource}`) }}</dd></dl>
               </div>
               <dl class="number hidden md:block"><dt class="text-xs text-muted">{{ t("common.pnl") }}</dt><dd :class="pnlClass(position.pnl)">{{ signedUsd(position.pnl) }} <span class="text-xs">{{ formatPct(position.pnlPct) }}</span></dd></dl>
+              <PositionActionButtons v-if="position.actionTarget && auth.user && auth.user.id === row.ownerUserId" class="mt-2 md:col-span-full md:mt-0" :disabled="busy" @action="kind => position.actionTarget && open(kind, row, position.actionTarget)" />
             </article>
           </div>
         </div>
       </template>
     </DataTable>
+    </PositionActions>
     <AccountFormModal :open="showModal" :account="editing" :proxies="proxies" @close="showModal = false" @saved="load(true)" />
   </div>
 </template>
