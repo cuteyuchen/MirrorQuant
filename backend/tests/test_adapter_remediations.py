@@ -240,6 +240,28 @@ async def test_binance_protection_uses_algo_order_endpoint():
     assert call.args == ("POST", "/fapi/v1/algoOrder")
     assert call.kwargs["params"]["triggerPrice"] == "90"
     assert "stopPrice" not in call.kwargs["params"]
+    assert call.kwargs["params"]["quantity"] == "1"
+    assert "closePosition" not in call.kwargs["params"]
+
+
+async def test_binance_close_position_protection_omits_quantity_and_reduce_only():
+    venue = adapter(BinanceAdapter)
+    venue._request = AsyncMock(return_value={"algoId": "protection"})
+    result = await venue.place_tp_sl("BTCUSDT", "long", "1", sl_px="90", close_position=True)
+    assert result["slOrderId"] == "protection"
+    params = venue._request.call_args.kwargs["params"]
+    assert params["closePosition"] == "true"
+    assert "quantity" not in params
+    assert "reduceOnly" not in params
+
+
+async def test_binance_cancel_single_protection_order_uses_algo_id():
+    venue = adapter(BinanceAdapter)
+    venue._request = AsyncMock(return_value={})
+    assert await venue.cancel_protection_order("BTCUSDT", "algo-9") is True
+    call = venue._request.call_args
+    assert call.args == ("DELETE", "/fapi/v1/algoOrder")
+    assert call.kwargs["params"] == {"symbol": "BTCUSDT", "algoId": "algo-9"}
 
 
 async def test_bitget_oneway_protection_uses_buy_sell_hold_side():

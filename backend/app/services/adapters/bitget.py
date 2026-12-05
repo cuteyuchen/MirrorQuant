@@ -414,6 +414,7 @@ class BitgetAdapter(BaseExchangeAdapter):
         tp_px: Optional[str] = None,
         sl_px: Optional[str] = None,
         td_mode: str = "cross",
+        close_position: bool = False,
     ) -> Dict[str, Any]:
         if not tp_px and not sl_px:
             return {"ok": False, "details": "No TP/SL trigger price specified"}

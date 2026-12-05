@@ -254,6 +254,7 @@ async def test_set_tp_sl_supports_partial_quantity(mcp_action_context):
             refresh_after_action=refresh,
         )
     assert result["quantity"] == "1.25"
+    assert result["closePosition"] is False
     adapter.place_tp_sl.assert_awaited_once_with(
         inst_id="BTCUSDT",
         pos_side="long",
@@ -261,6 +262,40 @@ async def test_set_tp_sl_supports_partial_quantity(mcp_action_context):
         tp_px="120",
         sl_px="90",
         td_mode="isolated",
+        close_position=False,
+    )
+
+
+async def test_set_tp_sl_full_position_uses_close_position(mcp_action_context):
+    user_id, account_id, adapter, adapter_provider, refresh = mcp_action_context
+    user = await load_user(user_id)
+    async with get_session_factory()() as db:
+        result = await set_position_tp_sl(
+            db,
+            user,
+            account_id,
+            inst_id="BTCUSDT",
+            pos_side="long",
+            tp_px="120",
+            sl_px="90",
+            confirm=True,
+            idempotency_key="full-tp-sl",
+            require_idempotency_key=True,
+            source="mcp",
+            audit_action="MCP_SET_ACCOUNT_POSITION_TP_SL",
+            adapter_provider=adapter_provider,
+            refresh_after_action=refresh,
+        )
+    assert result["quantity"] == "2.5"
+    assert result["closePosition"] is True
+    adapter.place_tp_sl.assert_awaited_once_with(
+        inst_id="BTCUSDT",
+        pos_side="long",
+        sz="2.5",
+        tp_px="120",
+        sl_px="90",
+        td_mode="isolated",
+        close_position=True,
     )
 
 

@@ -642,6 +642,7 @@ class BinanceAdapter(BaseExchangeAdapter):
         tp_px: Optional[str] = None,
         sl_px: Optional[str] = None,
         td_mode: str = "cross",
+        close_position: bool = False,
     ) -> Dict[str, Any]:
         if not tp_px and not sl_px:
             return {"ok": False, "details": "No TP/SL trigger price specified"}
@@ -655,15 +656,23 @@ class BinanceAdapter(BaseExchangeAdapter):
                 "type": ord_type,
                 "triggerPrice": str(stop_px),
                 "algoType": "CONDITIONAL",
-                "quantity": str(sz),
                 "workingType": "MARK_PRICE",
                 "priceProtect": "TRUE",
             }
+            if close_position:
+                # Position-bound form: Binance rejects closePosition combined
+                # with quantity or reduceOnly. The order closes whatever
+                # remains of the position and dies with the position, so a
+                # manual close cannot leave it behind as an orphan.
+                params["closePosition"] = "true"
+            else:
+                params["quantity"] = str(sz)
             if self.position_mode == "hedge":
                 params["positionSide"] = pos_side.upper()
             else:
                 params["positionSide"] = "BOTH"
-                params["reduceOnly"] = "true"
+                if not close_position:
+                    params["reduceOnly"] = "true"
             res = await self._request("POST", "/fapi/v1/algoOrder", params=params)
             self._invalidate_read_caches()
             order_id = str(res.get("algoId") or "")
@@ -713,6 +722,17 @@ class BinanceAdapter(BaseExchangeAdapter):
             # 不把撤单失败伪装成无订单，且日志不携带签名 URL。
             logger.error("Protective cancellation failed for %s (%s)", inst_id, type(exc).__name__)
             raise
+
+    async def cancel_protection_order(self, inst_id: str, order_id: str) -> bool:
+        # Algo orders are cancelled by algoId; normalized open orders carry
+        # that id as both order_id and algo_id.
+        await self._request(
+            "DELETE",
+            "/fapi/v1/algoOrder",
+            params={"symbol": inst_id, "algoId": order_id},
+        )
+        self._invalidate_read_caches()
+        return True
 
     _MAX_HISTORY_WINDOW_MS = 7 * 86_400_000 - 1
     _BINANCE_ORDER_RETENTION_DAYS = 90

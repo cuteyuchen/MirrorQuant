@@ -936,6 +936,10 @@ async def set_position_tp_sl(
         tp_text = _format_decimal(tp_price) if tp_price is not None else None
         sl_text = _format_decimal(sl_price) if sl_price is not None else None
         size = _format_decimal(protection_quantity)
+        # Full-position protection uses the venue's position-bound form so
+        # the order dies with the position instead of surviving a manual
+        # close as an orphan. Partial protection stays quantity-based.
+        close_position = protection_quantity == live_quantity
         allocations = await _allocations(db, account_id, inst_id, pos_side)
         request_details = {
             "source": source,
@@ -947,6 +951,7 @@ async def set_position_tp_sl(
             "tpPx": tp_text,
             "slPx": sl_text,
             "reduceOnly": True,
+            "closePosition": close_position,
             "allocations": allocations,
         }
         await _audit(
@@ -966,6 +971,7 @@ async def set_position_tp_sl(
                 tp_px=tp_text,
                 sl_px=sl_text,
                 td_mode=position.mgn_mode or account.margin_mode,
+                close_position=close_position,
             )
         except NotImplementedError as exc:
             result = {
@@ -1070,6 +1076,7 @@ async def set_position_tp_sl(
             "tpOrderId": result_payload.get("tpOrderId"),
             "slOrderId": result_payload.get("slOrderId"),
             "reduceOnly": True,
+            "closePosition": close_position,
             "refreshed": False,
         }
         await _audit(

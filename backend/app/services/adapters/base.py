@@ -626,13 +626,25 @@ class BaseExchangeAdapter(ABC):
         tp_px: Optional[str] = None,
         sl_px: Optional[str] = None,
         td_mode: str = "cross",
+        close_position: bool = False,
     ) -> Dict[str, Any]:
-        """Place conditional TP/SL guard order(s) for an open position."""
+        """Place conditional TP/SL guard order(s) for an open position.
+
+        ``close_position=True`` asks for a position-bound order that closes
+        the whole position on trigger (and is cancelled by the venue when
+        the position disappears) instead of a fixed-quantity order. Venues
+        without that mode fall back to the quantity form; callers must not
+        assume the binding took effect without reading orders back.
+        """
         return {"ok": False, "unsupported": True, "details": f"TP/SL orders not supported on {self.exchange}"}
 
     async def cancel_tp_sl(self, inst_id: str, pos_side: Optional[str] = None) -> bool:
         """Cancel pending conditional TP/SL orders for an instrument."""
         return False
+
+    async def cancel_protection_order(self, inst_id: str, order_id: str) -> bool:
+        """Cancel one pending conditional TP/SL order by its venue order id."""
+        raise ExchangeAPIError(self.exchange, "UNSUPPORTED_CANCEL", "Single protection-order cancellation unavailable")
 
     def get_dataset_capabilities(self) -> Dict[str, DatasetCapability]:
         return {

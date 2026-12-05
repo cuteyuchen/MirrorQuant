@@ -106,7 +106,7 @@ async def test_set_tp_sl_uses_live_position_and_refreshes(action_client, side, c
     assert response.status_code == 200, response.text
     assert response.json() == {"ok": True, "refreshed": True}
     adapter.place_tp_sl.assert_awaited_once_with(inst_id="BTCUSDT", pos_side=side, sz="1.25", tp_px=expected[0],
-                                               sl_px=expected[1], td_mode="isolated")
+                                               sl_px=expected[1], td_mode="isolated", close_position=True)
     details = await audit_details("SET_ACCOUNT_POSITION_TP_SL")
     assert (details["tpPx"], details["slPx"]) == expected
     sync_account.assert_awaited_once()
