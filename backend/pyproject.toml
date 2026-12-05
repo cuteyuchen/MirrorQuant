@@ -1,6 +1,6 @@
 [project]
 name = "mirror-quant-backend"
-version = "1.4.29"
+version = "1.4.30"
 description = "MirrorQuant multi-lead copy-trading & quantitative monitoring engine"
 requires-python = ">=3.12"
 dependencies = [
@@ -19,6 +19,7 @@ dependencies = [
     "PyJWT>=2.9.0,<3",
     "python-multipart>=0.0.12,<0.1",
     "segno>=1.6.0,<2",
+    "mcp>=2.3.0,<3",
 ]
 
 [project.optional-dependencies]

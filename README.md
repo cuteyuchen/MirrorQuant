@@ -113,6 +113,18 @@ docker compose up -d --build
 
 ---
 
+## MCP Operator Server / MCP 操作服务
+
+MirrorQuant includes a local MCP server for account inspection and narrow,
+reduce-only position operations. It has no tool that opens or increases a
+position. Trading writes are disabled by default and require a bound user,
+explicit write enablement, `confirm=true`, and an idempotency key. See
+[docs/mcp.md](docs/mcp.md).
+
+MirrorQuant 内置本地 MCP 服务，可查看账户并执行受限的只减仓持仓操作；没有开仓或加仓工具。交易写操作默认关闭，必须绑定用户、显式开启写权限，并带确认参数与幂等键。详见 [docs/mcp.md](docs/mcp.md)。
+
+---
+
 ## Release / 发布流程
 
 - The version number lives in the repo-root `VERSION` file; `backend/pyproject.toml` and `frontend/package.json` must carry the same number (CI checks this). 版本号以仓库根目录的 `VERSION` 文件为准，`backend/pyproject.toml` 与 `frontend/package.json` 须与之保持一致（CI 会校验）。
@@ -171,6 +183,8 @@ npm run build
 | `MQ_CORS_ORIGINS` | *(local console origins)* | Exact allowed HTTP/WebSocket origins; add the deployed console's HTTPS origin |
 | `MQ_TRUSTED_PROXY_CIDRS` | Compose: `127.0.0.0/8,::1/128,172.30.0.3/32` | `.env` 显式值优先；只信任受控代理地址，应用自身缺省仅信任 loopback |
 | `MQ_ENABLE_BACKGROUND_ENGINE` | `true` | Enable background lead polling & copy routing loop |
+| `MQ_MCP_USER_ID` | `0` | MirrorQuant user id bound to the MCP operator server; required to start MCP |
+| `MQ_MCP_ENABLE_WRITES` | `false` | Enable MCP trading writes; each write still requires confirmation and an idempotency key |
 | `MQ_ALLOW_DIRECT_EGRESS` | `true` | Legacy direct-egress fallback for unknown/unspecified exchanges; explicit exchange lists take precedence |
 | `MQ_PROXY_REQUIRED_EXCHANGES` | `binance` | Comma-separated or JSON exchange list that requires a healthy enabled proxy; overrides both the direct list and global flag |
 | `MQ_DIRECT_EGRESS_EXCHANGES` | `okx,bybit,bitget` | 未绑定代理时允许直连；显式指定的代理失效后不得直连或切换其他节点 |

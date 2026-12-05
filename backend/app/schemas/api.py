@@ -272,6 +272,20 @@ class AccountPositionAction(CamelModel):
 class AccountPositionProtection(AccountPositionAction):
     tp_px: Decimal | None = Field(default=None, gt=0, max_digits=38, decimal_places=24, allow_inf_nan=False)
     sl_px: Decimal | None = Field(default=None, gt=0, max_digits=38, decimal_places=24, allow_inf_nan=False)
+    quantity: Decimal | None = Field(default=None, gt=0, max_digits=38, decimal_places=24, allow_inf_nan=False)
+    notional_usd: Decimal | None = Field(default=None, gt=0, max_digits=38, decimal_places=24, allow_inf_nan=False)
+    fraction: Decimal | None = Field(default=None, gt=0, le=1, max_digits=38, decimal_places=24, allow_inf_nan=False)
+    expected_quantity: Decimal | None = Field(default=None, gt=0, max_digits=38, decimal_places=24, allow_inf_nan=False)
+
+
+class AccountPositionReduce(AccountPositionAction):
+    quantity: Decimal | None = Field(default=None, gt=0, max_digits=38, decimal_places=24, allow_inf_nan=False)
+    notional_usd: Decimal | None = Field(default=None, gt=0, max_digits=38, decimal_places=24, allow_inf_nan=False)
+    fraction: Decimal | None = Field(default=None, gt=0, le=1, max_digits=38, decimal_places=24, allow_inf_nan=False)
+    close_all: bool = False
+    expected_quantity: Decimal | None = Field(default=None, gt=0, max_digits=38, decimal_places=24, allow_inf_nan=False)
+    confirm: StrictBool = False
+    idempotency_key: Optional[str] = Field(default=None, max_length=128)
 
 
 class BindingCreate(CamelModel):
