@@ -102,7 +102,7 @@ async def seed_allocations(t, own_qty=1, other_qty=9, physical_qty=None):
 
 async def run_batch(t, exchange, side="SELL", qty=1, remaining=0, event="test-event",
                     position_side="LONG", avg_price="100", positions=None, my_equity=1000,
-                    time_ms=NOW_MS - 150_000):
+                    time_ms=NOW_MS - 150_000, lead_margin_balance=1000):
     batch = {"symbol": "BTCUSDT", "side": side, "positionSide": position_side, "qty": str(qty),
              "avgPrice": avg_price, "notional": str(Decimal(str(qty)) * 100), "_event_id": event,
              "startTime": time_ms, "endTime": time_ms}
@@ -117,7 +117,8 @@ async def run_batch(t, exchange, side="SELL", qty=1, remaining=0, event="test-ev
         await t.db.commit()
     await t.router._execute_batch_for_binding(
         t.db, t.binding, t.lead, t.account, exchange, batch,
-        lead_margin_balance=1000, active_lead_positions={f"BTCUSDT_{position_side}": remaining}, my_equity=my_equity,
+        lead_margin_balance=lead_margin_balance,
+        active_lead_positions={f"BTCUSDT_{position_side}": remaining}, my_equity=my_equity,
         positions=positions if positions is not None else ([] if is_open else [t.pos]),
         instruments={"BTCUSDT": t.spec}, global_kill=False,
         notify_cfg={}, resilience_cfg=None, risk_defaults=None,
@@ -801,3 +802,49 @@ async def test_unfilled_canceled_add_enters_cycle_ratio_denominator_and_ignores_
     assert alloc.lead_qty_exact == "2.5"
     assert alloc.expected_qty_exact == "0"
     assert alloc.cycle_ratio_exact is None
+
+
+async def test_stale_locked_expectation_does_not_poison_new_cycle_first_fill(trading):
+    # 回归（2026-12-06 BTCUSDT 实盘数值）：旧周期已平仓但 allocation 残留
+    # expected=0.017 / ratio=0.00026559 / lead=64.008，owned=0。新周期首笔
+    # 成交 0.017、lead_delta=24.614 不能把旧 lead 分母带进来，否则锁定比例
+    # 被稀释，第二次加仓 lead_delta=24.554（总量 49.168）会被误跳过。
+    t = trading
+    t.binding.enable_circuit_breaker = False
+    t.spec = InstrumentSpec("BTCUSDT", Decimal("1"), Decimal("0.001"), Decimal("0.001"), Decimal("0.1"),
+                            max_lvr=100, min_notional=Decimal("0.1"), max_sz=Decimal("1000"),
+                            market_max_sz=Decimal("1000"))
+    stale = PositionAllocation(
+        binding_id=t.binding.id, account_id=t.account.id, inst_id="BTCUSDT", pos_side="long",
+        owned_qty=0, owned_qty_exact="0", entry_cost=0, entry_cost_exact="0",
+        expected_qty_exact="0.017", cycle_ratio_exact="0.00026559", lead_qty_exact="64.008",
+        generation=1, opened_at_ms=NOW_MS - 3_600_000,
+    )
+    t.db.add(stale)
+    await t.db.commit()
+
+    # 新周期首笔：实际成交 0.017，分母只能是本笔 lead_delta=24.614。
+    first = OfflineExchange(fill="0.017", state="filled")
+    await run_batch(t, first, side="BUY", qty="24.614", remaining=Decimal("24.614"), event="new-cycle-first-fill",
+                    positions=[], my_equity=769.28, lead_margin_balance=1_087_221.82)
+    await t.db.refresh(stale)
+    assert stale.owned_qty_exact == "0.017"
+    assert stale.expected_qty_exact == "0.017"
+    assert stale.lead_qty_exact == "24.614"
+    assert Decimal(stale.cycle_ratio_exact) == Decimal("0.017") / Decimal("24.614")
+    assert stale.generation == 2
+
+    # 带单再加 24.554（总量 49.168）：目标约 0.0344，应补买 0.017，不得误跳过。
+    t.pos.pos = t.pos.avail_pos = Decimal("0.017")
+    t.pos.notional_usd = 1.7
+    second = OfflineExchange(fill="0.017", state="filled")
+    await run_batch(t, second, side="BUY", qty="24.554", remaining=Decimal("49.168"), event="new-cycle-second-add",
+                    positions=[t.pos], my_equity=769.28, lead_margin_balance=1_087_221.82)
+    assert len(second.orders) == 1
+    assert Decimal(str(second.orders[0]["sz"])) == Decimal("0.017")
+    assert "SKIPPED_ALREADY_FOLLOWED" not in await execution_statuses(t)
+    await t.db.refresh(stale)
+    assert stale.owned_qty_exact == "0.034"
+    assert stale.expected_qty_exact == "0.034"
+    assert stale.lead_qty_exact == "49.168"
+    assert Decimal(stale.cycle_ratio_exact) == Decimal("0.034") / Decimal("49.168")

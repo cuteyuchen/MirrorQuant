@@ -822,7 +822,12 @@ class CopyRouter:
             else:
                 actual_base = delta * spec.ct_val
                 was_zero = owned == 0
-                prior_locked_lead = self._positive_exact(allocation.lead_qty_exact) if was_zero else None
+                prior_locked_lead = None
+                if was_zero and self._positive_exact(allocation.expected_qty_exact) is None \
+                        and self._positive_exact(allocation.cycle_ratio_exact) is None:
+                    # 只有纯未成交分母（expected/ratio 为空）才属于当前周期；带旧周期
+                    # 锁定值的 lead 是残留，不能并入新周期首笔成交的分母。
+                    prior_locked_lead = self._positive_exact(allocation.lead_qty_exact)
                 if was_zero:
                     allocation.generation += 1
                     allocation.opened_at_ms = source_time_ms or intent.source_time_ms or int(time.time() * 1000)
