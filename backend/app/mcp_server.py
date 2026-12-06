@@ -9,7 +9,11 @@ through ``MQ_MCP_USER_ID`` (or ``--user-id``).  Trading writes remain disabled
 unless ``MQ_MCP_ENABLE_WRITES=true`` (or ``--enable-writes``) is set, and each
 trading write additionally requires ``confirm=true`` plus an idempotency key.
 
-There is intentionally no tool that opens or increases a position.
+Opening a new position is a separate capability and remains disabled unless
+``MQ_MCP_ENABLE_OPEN_POSITION=true`` (or ``--enable-open-position``) is also
+set.  The open tool is limited to accounts #5/#7, requires an explicit
+authorization reference, re-reads live state and the daily stop line, and
+must verify TP/SL protection immediately after the fill.
 """
 
 from __future__ import annotations
@@ -40,6 +44,7 @@ from app.services.adapters.factory import close_exchange_adapters
 from app.services.engine.equity import account_equity_display, account_usdt_day_start, account_usdt_hwm
 from app.services.engine.orchestrator import orchestrator
 from app.services.engine.serialization import execution_lock
+from app.services.open_position import open_position as open_position_service
 from app.services.position_actions import (
     PositionActionError,
     cancel_position_tp_sl,
@@ -79,11 +84,15 @@ class MirrorQuantMCPTools:
         *,
         user_id: Optional[int] = None,
         enable_writes: Optional[bool] = None,
+        enable_open_position: Optional[bool] = None,
         session_factory: Optional[async_sessionmaker[AsyncSession]] = None,
     ):
         settings = get_settings()
         self.user_id = settings.mcp_user_id if user_id is None else user_id
         self.enable_writes = settings.mcp_enable_writes if enable_writes is None else enable_writes
+        self.enable_open_position = (
+            settings.mcp_enable_open_position if enable_open_position is None else enable_open_position
+        )
         self.session_factory = session_factory or get_session_factory()
 
     async def startup(self) -> None:
@@ -128,6 +137,13 @@ class MirrorQuantMCPTools:
         if not self.enable_writes:
             raise ToolError("MCP writes are disabled; set MQ_MCP_ENABLE_WRITES=true to enable them")
 
+    def _require_open_position_access(self) -> None:
+        self._require_write_access()
+        if not self.enable_open_position:
+            raise ToolError(
+                "MCP open-position channel is disabled; set MQ_MCP_ENABLE_OPEN_POSITION=true to enable it"
+            )
+
     async def _read_account(self, db: AsyncSession, user: User, account_id: int) -> TradingAccount:
         account = await db.get(TradingAccount, account_id)
         if account is None or account.deleted_at is not None:
@@ -170,6 +186,7 @@ class MirrorQuantMCPTools:
             "userId": user.id,
             "username": user.username,
             "writesEnabled": self.enable_writes,
+            "openPositionEnabled": self.enable_open_position,
         }
 
     async def system_status(self) -> dict[str, Any]:
@@ -203,6 +220,7 @@ class MirrorQuantMCPTools:
             "ok": True,
             "version": get_app_version(),
             "writesEnabled": self.enable_writes,
+            "openPositionEnabled": self.enable_open_position,
             "globalKillSwitch": bool(global_kill_switch),
             "accountCount": int(account_count or 0),
             "bindingCount": int(binding_count or 0),
@@ -463,6 +481,41 @@ class MirrorQuantMCPTools:
                 audit_action="MCP_CANCEL_ACCOUNT_POSITION_TP_SL",
             )
 
+    async def open_position(
+        self,
+        account_id: int,
+        inst_id: str,
+        pos_side: PosSide,
+        notional_usd: str,
+        reference_price: str,
+        stop_price: str,
+        target_price: str,
+        worst_loss_usd: str,
+        roundtrip_cost_ratio: str,
+        authorization_ref: str,
+        confirm: bool,
+        idempotency_key: str,
+    ) -> dict[str, Any]:
+        self._require_open_position_access()
+        async with self.session_factory() as db:
+            user = await self._require_user(db)
+            return await open_position_service(
+                db,
+                user,
+                account_id,
+                inst_id=inst_id,
+                pos_side=pos_side,
+                notional_usd=notional_usd,
+                reference_price=reference_price,
+                stop_price=stop_price,
+                target_price=target_price,
+                worst_loss_usd=worst_loss_usd,
+                roundtrip_cost_ratio=roundtrip_cost_ratio,
+                authorization_ref=authorization_ref,
+                confirm=confirm,
+                idempotency_key=idempotency_key,
+            )
+
     async def sync_account(self, account_id: int, confirm: bool) -> dict[str, Any]:
         self._require_write_access()
         if confirm is not True:
@@ -545,8 +598,11 @@ def create_mcp_server(tools: Optional[MirrorQuantMCPTools] = None) -> MCPServer:
         version=get_app_version(),
         instructions=(
             "MirrorQuant operator tools. Preview a reduction before writing. "
-            "Trading writes require confirm=true and a unique idempotencyKey; "
-            "all trading writes are reduce-only and cannot open or increase a position."
+            "Trading writes require confirm=true and a unique idempotencyKey. "
+            "Reduce/close/TP-SL writes are reduce-only. Opening a new position "
+            "uses open_position only when the separate open-position channel is "
+            "enabled; it requires authorizationRef, live-state and daily stop-line "
+            "checks, and verified TP/SL protection after fill."
         ),
         lifespan=lifespan,
     )
@@ -758,6 +814,46 @@ def create_mcp_server(tools: Optional[MirrorQuantMCPTools] = None) -> MCPServer:
             raise _tool_error(exc) from exc
 
     @mcp.tool(annotations=WRITE)
+    async def open_position(
+        account_id: int,
+        inst_id: str,
+        pos_side: PosSide,
+        notional_usd: str,
+        reference_price: str,
+        stop_price: str,
+        target_price: str,
+        worst_loss_usd: str,
+        roundtrip_cost_ratio: str,
+        authorization_ref: str,
+        confirm: bool,
+        idempotency_key: str,
+    ) -> dict[str, Any]:
+        """Open one new market position with immediate verified TP/SL.
+
+        Disabled unless writes and the separate open-position channel are
+        enabled. Only accounts #5/#7 are eligible. Requires authorization_ref,
+        confirm=true, a unique idempotency_key, structural stop/target, and a
+        worst-loss value consistent with notional, stop distance, and cost.
+        """
+        try:
+            return await tool_impl.open_position(
+                account_id,
+                inst_id,
+                pos_side,
+                notional_usd,
+                reference_price,
+                stop_price,
+                target_price,
+                worst_loss_usd,
+                roundtrip_cost_ratio,
+                authorization_ref,
+                confirm,
+                idempotency_key,
+            )
+        except Exception as exc:
+            raise _tool_error(exc) from exc
+
+    @mcp.tool(annotations=WRITE)
     async def sync_account(account_id: int, confirm: bool) -> dict[str, Any]:
         """Refresh one account snapshot from the exchange. Requires confirm=true."""
         try:
@@ -792,6 +888,7 @@ def main(argv: Optional[list[str]] = None) -> None:
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--user-id", type=int, default=None)
     parser.add_argument("--enable-writes", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--enable-open-position", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument(
         "--allow-remote-http",
         action="store_true",
@@ -803,7 +900,11 @@ def main(argv: Optional[list[str]] = None) -> None:
     if args.transport == "streamable-http" and not _is_loopback(args.host) and not args.allow_remote_http:
         parser.error("streamable HTTP on a non-loopback host requires --allow-remote-http")
 
-    tools = MirrorQuantMCPTools(user_id=args.user_id, enable_writes=args.enable_writes)
+    tools = MirrorQuantMCPTools(
+        user_id=args.user_id,
+        enable_writes=args.enable_writes,
+        enable_open_position=args.enable_open_position,
+    )
     server = create_mcp_server(tools)
     if args.transport == "stdio":
         server.run(transport="stdio")

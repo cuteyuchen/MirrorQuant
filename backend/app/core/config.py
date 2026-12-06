@@ -146,6 +146,9 @@ class Settings(BaseSettings):
     # binds the server to one MirrorQuant user and explicitly enables them.
     mcp_user_id: int = Field(default=0, ge=0)
     mcp_enable_writes: bool = False
+    # Opening a new position is a separate, higher-risk MCP capability and
+    # stays off even when reduce-only MCP writes are enabled.
+    mcp_enable_open_position: bool = False
     readiness_heartbeat_max_age_sec: float = Field(default=30.0, gt=0, allow_inf_nan=False)
     readiness_db_timeout_sec: float = Field(default=2.0, gt=0, le=30, allow_inf_nan=False)
     notification_outbox_max_attempts: int = Field(default=8, ge=1, le=20)  # 默认退避覆盖十五分钟以上。

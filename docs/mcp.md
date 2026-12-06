@@ -1,8 +1,9 @@
 # MirrorQuant MCP
 
 MirrorQuant includes a local MCP server for operator tools. It lets an MCP
-client inspect accounts and perform narrow, reduce-only position operations
-without ad-hoc scripts or direct exchange calls.
+client inspect accounts and perform narrow position operations without ad-hoc
+scripts or direct exchange calls. Reduce/close/TP-SL operations remain
+reduce-only; opening a new position is a separate guarded capability.
 
 ## Safety model
 
@@ -11,7 +12,16 @@ without ad-hoc scripts or direct exchange calls.
   only for a trusted local operator process.
 - Every trading write requires `confirm=true` and a unique
   `idempotency_key`.
-- There is no tool that opens or increases a position.
+- Opening a new position is disabled by default even when writes are enabled.
+  Set `MQ_MCP_ENABLE_OPEN_POSITION=true` only for the operator process that
+  should be allowed to open positions.
+- `open_position` is limited to user-owned accounts #5/#7. It requires an
+  explicit `authorization_ref`, notional amount, reference/stop/target prices,
+  worst-loss amount, and round-trip cost ratio. It re-reads live positions,
+  open orders, equity, instrument rules, reference price, and the daily
+  profit stop line before ordering. After a fill it must place and read back
+  full-position TP/SL; if protection cannot be verified it attempts a
+  reduce-only emergency close and reports failure instead of silent success.
 - Reductions and full closes always submit market orders with
   `reduce_only=true`.
 - TP/SL placement uses the venue adapter's protective-order path for an
@@ -43,6 +53,7 @@ Write tools:
 - `close_position`
 - `set_position_tp_sl`
 - `cancel_position_tp_sl`
+- `open_position` (separate default-off channel)
 - `sync_account`
 
 `preview_position_reduction` accepts exactly one size selector:
