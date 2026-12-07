@@ -848,3 +848,76 @@ async def test_stale_locked_expectation_does_not_poison_new_cycle_first_fill(tra
     assert stale.expected_qty_exact == "0.034"
     assert stale.lead_qty_exact == "49.168"
     assert Decimal(stale.cycle_ratio_exact) == Decimal("0.034") / Decimal("49.168")
+
+
+def _two_leg_specs():
+    def spec(symbol):
+        return InstrumentSpec(symbol, Decimal("1"), Decimal("0.1"), Decimal("0.1"), Decimal("0.1"),
+                              max_lvr=100, min_notional=Decimal("5"), max_sz=Decimal("1000"),
+                              market_max_sz=Decimal("1000"))
+    return {"ETHUSDT": spec("ETHUSDT"), "XAUUSDT": spec("XAUUSDT")}
+
+
+async def _seed_eth_mismatch(t):
+    """2026-12-07 现场：ETH 账面 1.089、实盘 0（用户手动平仓后对账滞后）。"""
+    eth = PositionAllocation(binding_id=t.binding.id, account_id=t.account.id, inst_id="ETHUSDT",
+                             pos_side="long", owned_qty=Decimal("1.089"),
+                             owned_qty_exact="1.089", entry_cost=Decimal("108.9"),
+                             entry_cost_exact="108.9", opened_at_ms=100)
+    t.db.add(eth)
+    await t.db.commit()
+    return eth
+
+
+async def run_open_batch_for_symbol(t, exchange, symbol, side, position_side, qty=1,
+                                    instruments=None, positions=None, active_qty=1):
+    batch = {"symbol": symbol, "side": side, "positionSide": position_side, "qty": str(qty),
+             "avgPrice": "100", "notional": str(Decimal(str(qty)) * 100),
+             "_event_id": f"test-{symbol}-{side}",
+             "startTime": NOW_MS - 150_000, "endTime": NOW_MS - 150_000}
+    await t.router._execute_batch_for_binding(
+        t.db, t.binding, t.lead, t.account, exchange, batch,
+        lead_margin_balance=1000,
+        active_lead_positions={f"{symbol}_{position_side}": active_qty}, my_equity=1000,
+        positions=positions if positions is not None else [],
+        instruments=instruments, global_kill=False,
+        notify_cfg={}, resilience_cfg=None, risk_defaults=None)
+    await t.db.commit()
+
+
+async def test_unrelated_leg_mismatch_does_not_block_open(trading):
+    # 2026-12-07：ETH 账面 1.089、实盘 0，全账户门拦住了熬鹰三笔黄金开空。
+    # 门只应校验本次开仓的 (标的, 方向)，无关腿的不符只记对账提醒。
+    t = trading
+    await _seed_eth_mismatch(t)
+    exchange = OfflineExchange()
+    await run_open_batch_for_symbol(t, exchange, "XAUUSDT", "SELL", "SHORT",
+                                    instruments=_two_leg_specs(), positions=[])
+    assert "BLOCKED_ALLOCATION_MISMATCH" not in await execution_statuses(t)
+    assert len(exchange.orders) == 1
+
+
+async def test_same_leg_mismatch_still_blocks_open(trading):
+    # 对照：同一腿账实不符仍应拦截，门本身没被拆掉。
+    t = trading
+    await _seed_eth_mismatch(t)
+    exchange = OfflineExchange()
+    await run_open_batch_for_symbol(t, exchange, "ETHUSDT", "BUY", "LONG",
+                                    instruments=_two_leg_specs(), positions=[])
+    assert "BLOCKED_ALLOCATION_MISMATCH" in await execution_statuses(t)
+    assert len(exchange.orders) == 0
+
+
+async def test_allocation_mismatch_details_name_triggering_leg(trading):
+    # 拦截记录须写明触发的 (标的, 方向) 及 claimed / physical 的具体数值。
+    t = trading
+    await _seed_eth_mismatch(t)
+    exchange = OfflineExchange()
+    await run_open_batch_for_symbol(t, exchange, "ETHUSDT", "BUY", "LONG",
+                                    instruments=_two_leg_specs(), positions=[])
+    rows = (await t.db.scalars(select(ExecutionRecord).where(
+        ExecutionRecord.binding_id == t.binding.id,
+        ExecutionRecord.status == "BLOCKED_ALLOCATION_MISMATCH"))).all()
+    assert len(rows) == 1
+    assert "ETHUSDT" in rows[0].details and "long" in rows[0].details
+    assert "1.089" in rows[0].details and "0" in rows[0].details

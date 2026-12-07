@@ -408,3 +408,87 @@ async def test_parked_equal_watermark_and_same_ms_closes_recover_when_inventory_
     assert [order['side'] for order in list(simulation.orders.values())[6:]] == ['SELL'] * 3
     deliveries = (await trading.db.scalars(select(BindingDelivery))).all()
     assert all(row.state == 'APPLIED' for row in deliveries)
+
+
+class _StubAdapter:
+    def resolve_symbol(self, symbol, instruments, symbol_map=None):
+        return symbol, True
+
+
+async def test_disabled_period_opens_seed_source_inventory_for_later_close(trading, monkeypatch):
+    """2026-12-07 二饼：停用期带单员 5 笔开仓被跳过、水位留在 0，重新启用
+    并认领后带单员平仓被 BLOCKED_SOURCE_ORDERING 拦下。
+
+    停用跳过须在同一事务内推进水位（修复 2A），认领须用快照播种水位
+    （修复 2B）；平仓不再被拦截且水位全程与快照一致。
+    """
+    from app.services.adapters.binance import BinanceAdapter
+
+    simulation, engine, other = await prepare_simulation(trading, monkeypatch)
+    trading.binding.is_enabled = False
+    await trading.db.commit()
+    for _ in range(5):
+        simulation.event("BUY")
+        await engine.sync_lead(trading.db, trading.lead, proxies=[])
+    assert len(simulation.orders) == 0
+    state = await trading.db.get(BindingPositionProgress, (trading.binding.id, "BTCUSDT", "LONG"))
+    assert state is not None and state.source_remaining_qty == "5"
+    assert not (await trading.db.scalars(select(ExecutionRecord).where(
+        ExecutionRecord.status == "BLOCKED_SOURCE_ORDERING"))).all()
+
+    # 认领：先把水位人为打回陈旧的 0，模拟停用期遗留的失同步现场。
+    state.source_remaining_qty = "0"
+    await trading.db.commit()
+    trading.binding.is_enabled = True
+    await trading.db.commit()
+    simulation.physical = Decimal("7")  # 5 张手动 + 2 张对方绑定已占
+    snapshot = json.loads(trading.lead.snapshot_json)
+    adapter = BinanceAdapter(credentials={"api_key": "SYNTHETIC", "secret_key": "SYNTHETIC"})
+    adapter.base_url = "https://simulation.invalid"
+    instruments = await adapter.get_instruments()
+    adopted = await engine.router._adopt_matching_positions(
+        trading.db, trading.binding, trading.lead, trading.account, adapter, instruments,
+        snapshot, 1000, simulation.now, {"outbox_enabled": True, "notify_on_execution": True})
+    assert len(adopted) == 1 and adopted[0]["qty"] == 5.0
+    own = await trading.db.scalar(select(PositionAllocation).where(
+        PositionAllocation.binding_id == trading.binding.id))
+    assert Decimal(own.owned_qty_exact) == 5
+    state = await trading.db.get(BindingPositionProgress, (trading.binding.id, "BTCUSDT", "LONG"))
+    assert state.source_remaining_qty == "5" and state.review_reason is None
+
+    # 带单员全平：不再被 BLOCKED_SOURCE_ORDERING 拦截，水位回到 0。
+    simulation.event("SELL", "5")
+    await engine.sync_lead(trading.db, trading.lead, proxies=[])
+    assert not (await trading.db.scalars(select(ExecutionRecord).where(
+        ExecutionRecord.status == "BLOCKED_SOURCE_ORDERING"))).all()
+    await trading.db.refresh(state)
+    assert state.source_remaining_qty == "0"
+    await trading.db.refresh(own)
+    assert Decimal(own.owned_qty_exact) == 0
+    assert simulation.physical == 2
+
+
+async def test_reconcile_review_delivery_advances_source_water_level(trading):
+    """修复 2D：复核把待审查平仓转为 APPLIED 的同时，水位推进到该投递、
+    余量记 0，否则下一笔同腿事件仍按旧水位校验。"""
+    t = trading
+    t.account.positions_json = "[]"
+    payload = {"symbol": "BTCUSDT", "side": "SELL", "positionSide": "LONG", "qty": "1",
+               "qtyExact": "1", "avgPrice": "100", "notional": "100",
+               "_source_time_ms": NOW_MS - 1000, "_source_start_ms": NOW_MS - 2000,
+               "startTime": NOW_MS - 2000, "endTime": NOW_MS - 1000}
+    delivery = BindingDelivery(binding_id=t.binding.id, source_event_id="review-event:1",
+                               source_sequence=NOW_MS - 1000, payload_json=json.dumps(payload),
+                               state="PENDING", exit_progress="REVIEW_REQUIRED")
+    t.db.add(delivery)
+    t.db.add(BindingPositionProgress(binding_id=t.binding.id, symbol="BTCUSDT",
+                                     position_side="LONG", source_time_ms=NOW_MS - 5000,
+                                     source_event_id="older-event", source_remaining_qty="1",
+                                     cycle_tracked=True))
+    await t.db.commit()
+    await t.router._reconcile_review_deliveries(
+        t.db, t.binding, t.lead, t.account, _StubAdapter(), {}, [delivery], {})
+    await t.db.refresh(delivery)
+    assert delivery.state == "APPLIED" and delivery.exit_progress == "COMPLETE"
+    state = await t.db.get(BindingPositionProgress, (t.binding.id, "BTCUSDT", "LONG"))
+    assert state.source_remaining_qty == "0" and state.source_event_id == "review-event:1"

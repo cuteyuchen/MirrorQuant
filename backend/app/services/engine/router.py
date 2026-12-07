@@ -472,6 +472,125 @@ class CopyRouter:
         allocation.expected_qty_exact = None
         allocation.lead_qty_exact = None
 
+    @staticmethod
+    def _advance_position_progress(state, qty: Decimal, event_time_ms: int, event_id: str,
+                                   is_open: bool, *, close_cycle: bool = False) -> None:
+        """Advance one leg of BindingPositionProgress by a single source event.
+
+        Shared by the disabled-delivery skip, the ordering replay and the
+        review reconciliation (same semantics as the delivery loop's
+        remaining_by_event advance): opens add, closes subtract, the
+        watermark only moves forward, and an open leg marks the cycle
+        tracked. A closed cycle resets the remainder to zero. A close
+        that would drive the remainder below zero clamps at zero instead
+        of poisoning later ordering checks (a disabled-period close of a
+        pre-existing leg must not leave a negative water level).
+        """
+        if close_cycle:
+            state.source_remaining_qty = "0"
+        elif qty and qty > 0:
+            remaining = exact(state.source_remaining_qty or 0)
+            remaining = remaining + qty if is_open else remaining - qty
+            if remaining < 0:
+                logger.warning(
+                    "BindingPositionProgress %s %s %s would go negative (%s) on %s; clamping to 0",
+                    state.binding_id, state.symbol, state.position_side, remaining, event_id)
+                remaining = Decimal("0")
+            state.source_remaining_qty = format_exact(remaining)
+        if is_open:
+            state.cycle_tracked = True
+        if event_time_ms and event_time_ms > (state.source_time_ms or 0):
+            state.source_time_ms = event_time_ms
+            state.source_event_id = event_id
+
+    @staticmethod
+    async def _seed_position_progress(db, binding_id: int, symbol: str, position_side: str,
+                                      snapshot_qty: Decimal, fallback_time_ms: int):
+        """Seed (or repair) BindingPositionProgress from an adoption snapshot.
+
+        Adoption proves the lead currently holds snapshot_qty on this leg,
+        so the persisted source remainder is (re)set to that value instead
+        of trusting a possibly stale watermark (e.g. 0 left over from a
+        disabled period whose opens were skipped without advancing the
+        water level). The watermark moves to the latest already-applied
+        delivery for the leg when one exists, else to the snapshot
+        observation time. Only called when an adoption actually happens.
+        """
+        state = await db.get(BindingPositionProgress, (binding_id, symbol, position_side),
+                             populate_existing=True)
+        if state is None:
+            state = BindingPositionProgress(binding_id=binding_id, symbol=symbol,
+                                            position_side=position_side, source_time_ms=0,
+                                            source_event_id="", cycle_tracked=False)
+            db.add(state)
+        latest_time, latest_event = 0, ""
+        applied = (await db.scalars(select(BindingDelivery).where(
+            BindingDelivery.binding_id == binding_id, BindingDelivery.state == "APPLIED")
+            .order_by(BindingDelivery.source_sequence.desc()))).all()
+        for delivery in applied:
+            try:
+                payload = json.loads(delivery.payload_json or "{}")
+            except (ValueError, TypeError):
+                continue
+            source = payload.get("_closed") or payload
+            if (str(source.get("symbol") or "") != symbol or
+                    str(source.get("positionSide") or source.get("side") or "").upper() != position_side):
+                continue
+            latest_time = (payload.get("_source_time_ms", payload.get("endTime"))
+                           or delivery.source_sequence or 0)
+            latest_event = delivery.source_event_id
+            break
+        state.source_remaining_qty = format_exact(exact(snapshot_qty))
+        state.cycle_tracked = True
+        if latest_time and latest_time > (state.source_time_ms or 0):
+            state.source_time_ms, state.source_event_id = latest_time, latest_event
+        elif fallback_time_ms and fallback_time_ms > (state.source_time_ms or 0):
+            state.source_time_ms = fallback_time_ms
+            if latest_event:
+                state.source_event_id = latest_event
+        return state
+
+    @staticmethod
+    def _inventory_evidence(state, active, deliveries, delivery, remaining_by_event, source_position):
+        """Second-evidence figures for a BLOCKED_SOURCE_ORDERING record.
+
+        Persisted water level, live snapshot leg, predicted remainder
+        (persisted + pending legs, same formula as _position_ordering)
+        and snapshot-replay remainder (live snapshot walked back over the
+        pending legs). A predicted/snapshot mismatch means the persisted
+        water level is stale or a causal event is missing; these figures
+        let a human tell which without re-running the round. Deliberately
+        evidence only: the gate still blocks, because snapshot arithmetic
+        alone cannot distinguish a stale persisted level from a missing
+        causal event, and auto-releasing would weaken cycle attribution.
+        """
+        if state is None:
+            return ""
+        leg_key = f"{source_position[0]}_{source_position[1]}"
+        persisted = state.source_remaining_qty
+        snapshot_qty = active.get(leg_key)
+        predicted = None
+        if persisted is not None:
+            predicted = exact(persisted)
+            for other in deliveries:
+                if other.state == "APPLIED" or other.source_event_id == state.source_event_id:
+                    continue
+                try:
+                    other_payload = json.loads(other.payload_json)
+                except (ValueError, TypeError):
+                    continue
+                if "_closed" in other_payload:
+                    continue
+                if (other_payload.get("symbol"),
+                        str(other_payload.get("positionSide") or "").upper()) != source_position:
+                    continue
+                qty = exact(other_payload.get("qtyExact", other_payload.get("qty")) or 0)
+                predicted += (qty if is_open_leg(other_payload.get("side"),
+                                                 other_payload.get("positionSide")) else -qty)
+        return (f"; inventory evidence: persisted_remaining={persisted}, "
+                f"snapshot_active={snapshot_qty}, predicted_remaining={predicted}, "
+                f"snapshot_replay_remaining={remaining_by_event.get(delivery.source_event_id)}")
+
     @classmethod
     def _init_locked_expectation_if_empty(cls, allocation, base_qty: Decimal, lead_qty: Decimal) -> None:
         """认领对齐账本数量时同步应持仓基准：expected 与归属量一致、lead 基准取当前带单量。
@@ -1938,6 +2057,21 @@ class CopyRouter:
                             state.review_reason = "Historical applied source ordering is unprovable"
                         elif timestamp > state.source_time_ms:
                             state.source_time_ms, state.source_event_id = timestamp, delivery.source_event_id
+                # 新建行只重建时间戳会丢库存：按时间顺序把已应用的开/平腿
+                # 同步加减进 source_remaining_qty（与投递循环的
+                # remaining_by_event 同语义）。已消费的旧源事件
+                # (_imported_consumed_source) 仍走下面专用的扣减分支，
+                # 这里跳过，避免重复扣。
+                if not state.review_reason:
+                    for delivery, payload in sorted(rows, key=lambda row: row[0].source_sequence):
+                        if delivery.state != "APPLIED" or payload.get("_imported_consumed_source"):
+                            continue
+                        timestamp = payload.get("_source_time_ms", payload.get("startTime")) or 0
+                        self._advance_position_progress(
+                            state, exact(payload.get("qtyExact", payload.get("qty")) or 0),
+                            timestamp if type(timestamp) is int and timestamp > 0 else 0,
+                            delivery.source_event_id,
+                            is_open_leg(payload.get("side"), payload.get("positionSide")))
             else:
                 # 审查结论是派生 verdict，每轮按当前证据重算：证据恢复后
                 # 自动解除，证据仍坏则下面的检查会重新立起。只清结论，
@@ -2181,6 +2315,19 @@ class CopyRouter:
             delivery.exit_remaining_qty = "0"
             delivery.exit_progress = "COMPLETE"
             delivery.state = "APPLIED"
+            # 复核已证明该腿离场完成（归属与实盘双零）：来源水位同步推进
+            # 到该投递、余量记 0，否则下一笔同腿事件仍按旧水位校验。
+            progress = await db.get(BindingPositionProgress, (binding.id, symbol, position_side),
+                                    populate_existing=True)
+            if progress is None:
+                progress = BindingPositionProgress(binding_id=binding.id, symbol=symbol,
+                                                   position_side=position_side, source_time_ms=0,
+                                                   source_event_id="", cycle_tracked=False)
+                db.add(progress)
+            event_time = (payload.get("_source_time_ms", payload.get("endTime"))
+                          or delivery.source_sequence or 0)
+            self._advance_position_progress(progress, Decimal("0"), event_time,
+                                            delivery.source_event_id, False, close_cycle=True)
             previous_delivery = db.info.get("delivery")
             db.info["delivery"] = delivery
             try:
@@ -2492,6 +2639,9 @@ class CopyRouter:
             allocation.owned_qty_exact = format_exact(adoptable)
             allocation.owned_qty = float(allocation.owned_qty_exact)
             self._init_locked_expectation_if_empty(allocation, adoptable_base, lead_qty)
+            await self._seed_position_progress(
+                db, binding.id, symbol, position_side, lead_qty,
+                snapshot_observed_ms(snapshot) or received_at_ms)
             await self._upsert_guard(db, binding.id, inst_id, local_pos_side,
                                      float(entry_cost / adoptable))
             details = (f"Adopted existing position: my exposure {my_ratio:.2f}x, "
@@ -2656,6 +2806,11 @@ class CopyRouter:
                 allocation.generation += 1
                 self._clear_locked_expectation(allocation)
                 await self._clear_guard(db, binding.id, inst_id, local_pos_side)
+                # 带单员仍持有该腿（快照口径）：来源余量按快照播种，下一笔
+                # 带单平仓不再按陈旧水位拦截。
+                await self._seed_position_progress(
+                    db, binding.id, symbol, position_side, lead_qty,
+                    snapshot_observed_ms(snapshot) or received_at_ms)
                 details = ("持续自动认领：实盘仓位已平（0），账上 "
                            f"{owned} 已清零；带单员正在交易该标的")
                 await self._record_execution(
@@ -2686,6 +2841,9 @@ class CopyRouter:
             ct_val = spec_obj.ct_val if spec_obj is not None else Decimal("1")
             physical_base = physical_qty * ct_val
             self._init_locked_expectation_if_empty(allocation, physical_base, lead_qty)
+            await self._seed_position_progress(
+                db, binding.id, symbol, position_side, lead_qty,
+                snapshot_observed_ms(snapshot) or received_at_ms)
             allocation.generation += 1
             await self._upsert_guard(db, binding.id, inst_id, local_pos_side, float(entry_px))
             details = ("持续自动认领：实盘 "
@@ -3004,6 +3162,23 @@ class CopyRouter:
             )
         finally:
             db.info.pop("delivery", None)
+        # 停用期间仍不得下单，但来源库存水位必须跟着投递走：否则重新启用
+        # 后水位还停在停用前的值，带单员的平仓会被来源顺序门按陈旧水位
+        # 拦下（2026-12-07 二饼：停用期 5 笔开仓被跳过，水位留在 0）。
+        if symbol and position_side in ("LONG", "SHORT"):
+            state = await db.get(BindingPositionProgress, (binding.id, symbol, position_side),
+                                 populate_existing=True)
+            if state is None:
+                state = BindingPositionProgress(binding_id=binding.id, symbol=symbol,
+                                                position_side=position_side, source_time_ms=0,
+                                                source_event_id="", cycle_tracked=False)
+                db.add(state)
+            event_time = (batch.get("_source_time_ms") or source.get("_source_time_ms")
+                          or source.get("endTime") or delivery.source_sequence or 0)
+            self._advance_position_progress(
+                state, lead_qty, event_time, delivery.source_event_id,
+                is_open_leg(source.get("side"), position_side) if "_closed" not in batch else False,
+                close_cycle="_closed" in batch)
         delivery.state = "APPLIED"
         if delivery.exit_target_qty is not None:
             delivery.exit_progress = "SKIPPED_DISABLED"
@@ -3377,7 +3552,10 @@ class CopyRouter:
                                 source.get("side", ""), source.get("positionSide", ""), "RECONCILE_SOURCE", "BLOCKED_SOURCE_ORDERING",
                                 source.get("qty", 0), source.get("avgPrice", 0), source.get("notional", 0),
                                 my_price=review_price,
-                                details=state.review_reason + "; human reconciliation required", notify_cfg=notify_cfg,
+                                details=(state.review_reason + "; human reconciliation required"
+                                         + self._inventory_evidence(state, active, deliveries, delivery,
+                                                                    remaining_by_event, source_position)),
+                                notify_cfg=notify_cfg,
                                 complete_delivery=False)
                             db.info.pop("delivery", None)
                             continue
@@ -3745,11 +3923,28 @@ class CopyRouter:
         for owned in allocations:
             key = (owned.inst_id, owned.pos_side)
             claimed[key] = claimed.get(key, Decimal("0")) + self._owned_qty(owned)
-        if any(qty > physical.get(key, Decimal("0")) for key, qty in claimed.items()):
+        # 账实门只校验本次开仓的 (标的, 方向)：其他腿的账实不符是该腿的
+        # 对账问题，不得拦截无关标的的开仓（2026-12-07 实测：ETH 账面
+        # 1.089、实盘 0，拦住了熬鹰三笔黄金开空）。
+        open_key = (inst_id, local_pos_side)
+        open_claimed = claimed.get(open_key, Decimal("0"))
+        open_physical = physical.get(open_key, Decimal("0"))
+        if open_claimed > open_physical:
             await self._record_execution(db, binding, lead, account, symbol, inst_id, side, ps, action,
                 "BLOCKED_ALLOCATION_MISMATCH", lead_qty, lead_avg_px, lead_notional,
-                details="Exchange inventory is below allocated quantity; reconciliation required", notify_cfg=notify_cfg)
+                details=(f"Exchange inventory {open_physical} is below allocated quantity {open_claimed} "
+                         f"for {inst_id} {local_pos_side}; reconciliation required"),
+                notify_cfg=notify_cfg)
             return
+        for key, qty in claimed.items():
+            if key == open_key:
+                continue
+            unrelated_physical = physical.get(key, Decimal("0"))
+            if qty > unrelated_physical:
+                logger.warning(
+                    "Allocation mismatch on unrelated leg %s %s does not block open of %s %s: "
+                    "claimed %s > physical %s; reconciliation required",
+                    key[0], key[1], inst_id, local_pos_side, qty, unrelated_physical)
 
         allocation = next(
             (a for a in allocations
