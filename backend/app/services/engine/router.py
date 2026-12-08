@@ -550,8 +550,50 @@ class CopyRouter:
                 state.source_event_id = latest_event
         return state
 
-    @staticmethod
-    def _inventory_evidence(state, active, deliveries, delivery, remaining_by_event, source_position):
+    @classmethod
+    def _accounted_exit_predecessors(cls, state, pending):
+        """Find filled source reductions already covered by the pending flat checkpoint.
+
+        The delivery loop commits the source checkpoint before a follower exit
+        can fill. A strictly earlier reduction with a fill therefore reached
+        that accounting step, even if its frozen follower target was not fully
+        filled and the delivery is still pending. Require the exact pending
+        order-flow checkpoint: a newer timestamp or a flat snapshot alone
+        doesn't establish which reductions were counted.
+        """
+        if (state is None or state.source_remaining_qty is None or exact(state.source_remaining_qty) != 0 or
+                any(is_open_leg(payload.get("side"), payload.get("positionSide")) for _, payload in pending)):
+            return set()
+        checkpoint = next((delivery for delivery, payload in pending
+                           if delivery.source_event_id == state.source_event_id and payload.get("_source_key")
+                           and payload.get("_source_time_ms") == state.source_time_ms), None)
+        if checkpoint is None:
+            return set()
+        accounted = set()
+        for delivery, payload in pending:
+            completed_at = payload.get("_source_time_ms")
+            if (delivery.source_sequence < checkpoint.source_sequence and payload.get("_source_key")
+                    and type(completed_at) is int and completed_at < state.source_time_ms
+                    and cls._positive_exact(delivery.exit_filled_qty) is not None):
+                accounted.add(delivery.source_event_id)
+        return accounted
+
+    @classmethod
+    def _predict_source_remaining(cls, state, pending):
+        if state.source_remaining_qty is None:
+            return None
+        counted = cls._accounted_exit_predecessors(state, pending)
+        counted.add(state.source_event_id)
+        predicted = exact(state.source_remaining_qty)
+        for delivery, payload in pending:
+            if delivery.source_event_id in counted:
+                continue
+            quantity = exact(payload.get("qtyExact", payload.get("qty")))
+            predicted += quantity if is_open_leg(payload.get("side"), payload.get("positionSide")) else -quantity
+        return predicted
+
+    @classmethod
+    def _inventory_evidence(cls, state, active, deliveries, delivery, remaining_by_event, source_position):
         """Second-evidence figures for a BLOCKED_SOURCE_ORDERING record.
 
         Persisted water level, live snapshot leg, predicted remainder
@@ -569,24 +611,21 @@ class CopyRouter:
         leg_key = f"{source_position[0]}_{source_position[1]}"
         persisted = state.source_remaining_qty
         snapshot_qty = active.get(leg_key)
-        predicted = None
-        if persisted is not None:
-            predicted = exact(persisted)
-            for other in deliveries:
-                if other.state == "APPLIED" or other.source_event_id == state.source_event_id:
-                    continue
-                try:
-                    other_payload = json.loads(other.payload_json)
-                except (ValueError, TypeError):
-                    continue
-                if "_closed" in other_payload:
-                    continue
-                if (other_payload.get("symbol"),
-                        str(other_payload.get("positionSide") or "").upper()) != source_position:
-                    continue
-                qty = exact(other_payload.get("qtyExact", other_payload.get("qty")) or 0)
-                predicted += (qty if is_open_leg(other_payload.get("side"),
-                                                 other_payload.get("positionSide")) else -qty)
+        pending = []
+        for other in deliveries:
+            if other.state == "APPLIED":
+                continue
+            try:
+                payload = json.loads(other.payload_json)
+            except (ValueError, TypeError):
+                continue
+            if "_closed" not in payload and (payload.get("symbol"),
+                    str(payload.get("positionSide") or "").upper()) == source_position:
+                pending.append((other, payload))
+        try:
+            predicted = cls._predict_source_remaining(state, pending)
+        except (ValueError, InvalidOperation, TypeError):
+            predicted = None
         return (f"; inventory evidence: persisted_remaining={persisted}, "
                 f"snapshot_active={snapshot_qty}, predicted_remaining={predicted}, "
                 f"snapshot_replay_remaining={remaining_by_event.get(delivery.source_event_id)}")
@@ -2190,14 +2229,10 @@ class CopyRouter:
                 # legs stay blocked.
                 if not all(not open_leg for _event_id, open_leg in events):
                     state.review_reason = "Equal timestamps cannot order distinct source events; order IDs are not causal evidence"
-            if pending and state.source_remaining_qty is not None and not state.review_reason:
-                predicted = exact(state.source_remaining_qty)
-                for delivery, payload in pending:
-                    if delivery.source_event_id == state.source_event_id:
-                        continue
-                    quantity = exact(payload.get("qtyExact", payload.get("qty")))
-                    predicted += quantity if is_open_leg(payload.get("side"), payload.get("positionSide")) else -quantity
-                if predicted < 0 or predicted != active.get(f"{position[0]}_{position[1]}", Decimal("0")):
+            if pending and not state.review_reason:
+                predicted = self._predict_source_remaining(state, pending)
+                if predicted is not None and (
+                        predicted < 0 or predicted != active.get(f"{position[0]}_{position[1]}", Decimal("0"))):
                     state.review_reason = "Snapshot inventory conflicts with persisted source inventory; missing causal events or target"
             states[position] = state
         await db.commit()
@@ -3505,11 +3540,13 @@ class CopyRouter:
                     # Recover inventory immediately after each pending source event from
                     # the current snapshot and the chronological suffix of known events.
                     remaining_by_event = {}
+                    pending_by_position = defaultdict(list)
                     inventory = dict(active)
                     for pending in reversed(deliveries):
                         payload = json.loads(pending.payload_json)
                         if "_closed" in payload:
                             continue
+                        pending_by_position[(payload["symbol"], payload["positionSide"])].append((pending, payload))
                         leg = f"{payload['symbol']}_{payload['positionSide']}"
                         quantity = exact(payload.get("qtyExact", payload.get("qty")) or 0)
                         remaining_by_event[pending.source_event_id] = inventory.get(leg, Decimal("0"))
@@ -3517,6 +3554,8 @@ class CopyRouter:
                             inventory[leg] = max(Decimal("0"), inventory.get(leg, Decimal("0")) - quantity)
                         else:
                             inventory[leg] = inventory.get(leg, Decimal("0")) + quantity
+                    accounted_exits = {event_id for position, pending_rows in pending_by_position.items()
+                                       for event_id in self._accounted_exit_predecessors(ordering.get(position), pending_rows)}
                     for delivery in deliveries:
                         batch = json.loads(delivery.payload_json)
                         if not is_routable_snapshot(snapshot):
@@ -3558,6 +3597,8 @@ class CopyRouter:
                                 notify_cfg=notify_cfg,
                                 complete_delivery=False)
                             db.info.pop("delivery", None)
+                            continue
+                        if delivery.source_event_id in accounted_exits:
                             continue
                         if delivery.exit_target_qty is not None and exact(delivery.exit_remaining_qty) > 0:
                             later = [candidate for candidate in deliveries if candidate.source_sequence > delivery.source_sequence

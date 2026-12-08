@@ -769,6 +769,107 @@ async def prepare_tracked_exit(t, exchange, monkeypatch):
     return snapshot, [source_order("tracked-exit", "LONG", "SELL", NOW_MS - 150_000)]
 
 
+@pytest.mark.parametrize(("arrival", "first_qty", "second_qty"), [
+    ("together", "825.472", "825.471"),
+    ("restart", "825.471", "825.472"),
+    ("missing_source", "825.472", "825.470"),
+    ("unaccounted_close", "825.472", "825.471"),
+])
+async def test_gold_split_exit_counts_the_first_source_fill_once(trading, monkeypatch, arrival, first_qty, second_qty):
+    exchange = OfflineExchange(price=3792.79)
+    symbol = "XAUUSDT"
+    trading.spec = InstrumentSpec(symbol, Decimal("1"), Decimal("0.002"), Decimal("0.002"), Decimal("0.01"))
+    opened, first_at, second_at, closed_at = NOW_MS - 300_000, NOW_MS - 150_000, NOW_MS - 149_000, NOW_MS - 148_000
+    allocation = PositionAllocation(binding_id=trading.binding.id, account_id=trading.account.id, inst_id=symbol,
+                                    pos_side="short", owned_qty=1.058, owned_qty_exact="1.058",
+                                    entry_cost=3997.7588, opened_at_ms=opened)
+    progress = BindingPositionProgress(binding_id=trading.binding.id, symbol=symbol, position_side="SHORT",
+                                       source_time_ms=opened, source_event_id="prior-open",
+                                       source_remaining_qty="1650.943", cycle_tracked=True)
+    trading.db.add_all([allocation, progress])
+    await prepare_event_router(trading, exchange, monkeypatch)
+    exchange.get_instruments.return_value = {symbol: trading.spec}
+
+    async def positions():
+        quantity = Decimal("1.058") - sum(Decimal(order["sz"]) for order in exchange.orders)
+        return [ExchangePosition(symbol, symbol, "short", "cross", float(quantity), float(quantity),
+                                 3778.60, 0, 0, float(quantity * Decimal("3778.60")), 10)] if quantity else []
+
+    exchange.get_positions.side_effect = positions
+    first = dict(source_order("gold-first", "SHORT", "BUY", first_at, "3791.27"),
+                 symbol=symbol, executedQty=first_qty)
+    second = dict(source_order("gold-second", "SHORT", "BUY", second_at, "3791.27"),
+                  symbol=symbol, executedQty=second_qty)
+    snapshot = current_snapshot("SHORT")
+    if arrival == "missing_source":
+        snapshot["openPositions"] = [{"symbol": symbol, "positionSide": "SHORT", "qtyExact": "825.471"}]
+        trading.lead.snapshot_json = json.dumps(snapshot)
+        await trading.db.commit()
+        await trading.router.process_lead_events(trading.db, trading.lead, [first], [], snapshot, [trading.proxy])
+        assert allocation.owned_qty_exact == "0.53" and progress.source_remaining_qty == "825.471"
+
+    closed = {"id": "gold-cycle", "symbol": symbol, "side": "SHORT", "opened": opened,
+              "closed": closed_at, "maxQty": "1650.943", "avgCost": "3774.70", "avgClosePrice": "3791.27"}
+    snapshot["openPositions"], snapshot["closed"] = [], [closed]
+    trading.lead.snapshot_json = json.dumps(snapshot)
+    await trading.db.commit()
+    orders = [first, second]
+    if arrival in ("restart", "unaccounted_close"):
+        class InterruptedDelivery(BaseException):
+            pass
+
+        with monkeypatch.context() as interruption:
+            validate = trading.router._validate_exit_source
+
+            async def defer_second(db, binding, account, lead, payload, *args, **kwargs):
+                if payload.get("qtyExact") == first_qty:
+                    assert payload["_lead_remaining_qty"] == Decimal(second_qty)
+                if payload.get("qtyExact") == second_qty:
+                    assert progress.source_remaining_qty == "0"
+                    raise InterruptedDelivery
+                return await validate(db, binding, account, lead, payload, *args, **kwargs)
+
+            interruption.setattr(trading.router, "_validate_exit_source", defer_second)
+            with pytest.raises(InterruptedDelivery):
+                await trading.router.process_lead_events(trading.db, trading.lead, orders, [closed], snapshot, [trading.proxy])
+        assert allocation.owned_qty_exact == "0.53" and progress.source_remaining_qty == "0"
+        assert [Decimal(order["sz"]) for order in exchange.orders] == [Decimal("0.528")]
+        pending = (await trading.db.scalars(select(BindingDelivery).where(BindingDelivery.state == "PENDING"))).all()
+        assert progress.source_event_id == next(row.source_event_id for row in pending
+                                                if row.source_sequence == second_at)
+        if arrival == "unaccounted_close":
+            orders.append(dict(source_order("gold-unaccounted", "SHORT", "BUY", second_at - 1, "3791.27"),
+                               symbol=symbol, executedQty="0.001"))
+
+    async with get_session_factory()() as restarted:
+        router = CopyRouter(trading.router.vault)
+        lead = await restarted.get(LeadSource, trading.lead.id)
+        await router.process_lead_events(restarted, lead, orders, [closed], snapshot, [trading.proxy])
+        final_allocation = await restarted.get(PositionAllocation, allocation.id)
+        state = await restarted.get(BindingPositionProgress, (trading.binding.id, symbol, "SHORT"))
+        records = (await restarted.scalars(select(ExecutionRecord).order_by(ExecutionRecord.id))).all()
+        executed = [(row.action, row.my_qty_exact) for row in records if row.status == "EXECUTED"]
+        if arrival in ("missing_source", "unaccounted_close"):
+            assert executed == [("PARTIAL_REDUCE", "0.528")]
+            assert final_allocation.owned_qty_exact == "0.53"
+            assert "Snapshot inventory conflicts" in state.review_reason
+            blocked = [row for row in records if row.status == "BLOCKED_SOURCE_ORDERING"]
+            assert blocked
+            if arrival == "unaccounted_close":
+                assert all("predicted_remaining=-0.001," in row.details for row in blocked)
+        else:
+            assert executed == [("PARTIAL_REDUCE", "0.528"), ("FULL_CLOSE", "0.53")], [
+                (row.action, row.status, row.details) for row in records]
+            assert final_allocation.owned_qty_exact == state.source_remaining_qty == "0"
+            assert state.review_reason is None
+            assert not any(row.status == "BLOCKED_SOURCE_ORDERING" or
+                           (row.status == "DEFERRED_SOURCE_UNPROVEN" and "Snapshot inventory conflicts" in row.details)
+                           for row in records)
+            await router.process_lead_events(restarted, lead, orders, [closed], snapshot, [trading.proxy])
+            assert [Decimal(order["sz"]) for order in exchange.orders] == [Decimal("0.528"), Decimal("0.53")]
+            assert all(order["reduce_only"] for order in exchange.orders)
+
+
 @pytest.mark.parametrize("gate", ["source_recheck", "admission_recheck"])
 async def test_unsubmitted_source_exit_retries_after_restart_in_real_delivery_loop(trading, monkeypatch, gate):
     # 意图已落库但未 POST 的延期，在新路由器中仍须能重试同一冻结目标。
