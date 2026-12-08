@@ -142,6 +142,10 @@ class Settings(BaseSettings):
     ]
 
     enable_background_engine: bool = True
+    # 每小时机会扫描的总开关。关掉后不再自动跑整点扫描（页面仍可手动触发
+    # 一次扫描），跟单引擎、止损守护、链路监控不受影响。
+    # 生产用 MQ_ENABLE_OPPORTUNITY_SCAN=false 关闭，恢复时改回 true 并重启。
+    enable_opportunity_scan: bool = True
     # MCP is a local operator surface. Writes stay disabled until the deployer
     # binds the server to one MirrorQuant user and explicitly enables them.
     mcp_user_id: int = Field(default=0, ge=0)

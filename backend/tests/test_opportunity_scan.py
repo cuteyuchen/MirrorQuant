@@ -970,3 +970,16 @@ def test_target1_is_none_on_monotonic_new_low_without_confirmed_swing_short():
     assert result["target2"] is None
     assert result["rr"] is None
     assert result["category"] == CATEGORY_REBOUND_WATCH
+
+
+def test_opportunity_scan_scheduler_switch(monkeypatch):
+    # 机会扫描总开关：默认开；MQ_ENABLE_OPPORTUNITY_SCAN=false 时关。
+    # main.py 只在开关开时才启动整点调度器，手动触发接口不受影响。
+    from app.core.config import Settings
+
+    monkeypatch.delenv("MQ_ENABLE_OPPORTUNITY_SCAN", raising=False)
+    assert Settings().enable_opportunity_scan is True
+    monkeypatch.setenv("MQ_ENABLE_OPPORTUNITY_SCAN", "false")
+    assert Settings().enable_opportunity_scan is False
+    monkeypatch.setenv("MQ_ENABLE_OPPORTUNITY_SCAN", "true")
+    assert Settings().enable_opportunity_scan is True

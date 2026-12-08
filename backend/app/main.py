@@ -72,7 +72,8 @@ async def lifespan(_app: FastAPI):
         # 启动途中失败也进入资源清理，不能遗留后台任务和长连接。
         if settings.enable_background_engine:
             await orchestrator.start()
-            await opportunity_scheduler.start()
+            if settings.enable_opportunity_scan:
+                await opportunity_scheduler.start()
         await notification_outbox.start()
         yield
     finally:
